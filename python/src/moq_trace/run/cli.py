@@ -123,7 +123,8 @@ def parser() -> argparse.ArgumentParser:
     bench.add_argument(
         "--output",
         type=pathlib.Path,
-        help="Directory holding one subdirectory per relay (default: artifacts/bench-<UTC time>).",
+        help="Directory holding one subdirectory per relay. Defaults to a path under artifacts/ "
+        "named for the UTC timestamp, relays, and run settings.",
     )
     bench.add_argument(
         "--checkout",

@@ -92,9 +92,14 @@ object, which is a stress case; the default of 30 is one second of 30 fps video.
 `metrics.position_statistics` reports object metrics separately for the first
 object of each group and for the rest, so the setup cost stays visible.
 
-Each relay gets its own subdirectory under `--output`, which defaults to
-`artifacts/bench-<UTC time>`. The relays come from the launch profiles in the
-suite's `profiles` directory. A profile names the relay's checkout, binary,
+Each relay gets its own subdirectory under `--output`. By default, the directory
+under `artifacts/` starts with a UTC timestamp and the relay names, followed by
+any explicitly set numeric options, switches, relay CPUs, and sweep values.
+For example, a bench of `moq-dev-moq` and `google-quiche` with `--subscribers 4`
+can produce `artifacts/20261124T110306Z-moq-dev-moq-google-quiche-subscribers-4`.
+
+The relays come from the launch profiles in the suite's `profiles` directory.
+A profile names the relay's checkout, binary,
 arguments, readiness marker, and stop behavior, and may not set any workload key,
 so every relay in one invocation runs the same workload. The workload flags
 default to the experiment defaults. A relative profile checkout resolves against
@@ -303,9 +308,10 @@ Excess fanout and invalid trace boundaries still fail validation.
 `moq-trace plot` renders figures from an existing artifact, for example after changing the plotting code:
 
 ```sh
-moq-trace plot artifacts/bench-<UTC time>/moq-dev-moq/analysis.duckdb
-moq-trace plot artifacts/bench-<UTC time>
-moq-trace plot artifacts/bench-<UTC time>/comparison.duckdb
+bench_dir=artifacts/20261124T110306Z-moq-dev-moq-google-quiche-subscribers-4
+moq-trace plot "$bench_dir/moq-dev-moq/analysis.duckdb"
+moq-trace plot "$bench_dir"
+moq-trace plot "$bench_dir/comparison.duckdb"
 ```
 
 A run's figures go to `plots/` beside its `analysis.duckdb`. Given a bench
@@ -366,9 +372,8 @@ the process total. RSS is sampled
 resident memory, not heap size. Delivered bytes exclude QUIC overhead and count
 each subscriber's received copy; UDP throughput includes transport traffic.
 The comparison snapshot copies the monitoring summaries so comparison figures
-need no source run directories. Artifact schema version 11 requires re-analysis
-of older captures; monitoring sidecars are optional, with no synthetic zeros for
-missing measurements.
+need no source run directories. Monitoring sidecars are optional, with no
+synthetic zeros for missing measurements.
 
 The MoQ `full_span` starts where a stack first hands an object to MoQ and ends
 where MoQ finishes writing the copy, and stacks place that boundary differently,
@@ -444,9 +449,10 @@ and Google QUICHE integrations can use the default profile and report whichever
 canonical packet phases they expose.
 
 Every artifact carries one metadata row describing the measurement it holds.
-`python/src/moq_trace/metadata.py` is the schema that row must satisfy: a reader
-accepts keys a newer writer added, and rejects metadata that does not match the
-kind of the artifact it was found in.
+The reader requires artifact schema version 18 and validates the row against
+the schema for its artifact kind in `python/src/moq_trace/metadata.py`. It rejects
+unknown metadata keys. To regenerate an older run artifact, re-analyze its retained
+CTF capture. Rebuild older comparison artifacts from current run artifacts.
 
 ## Verification
 
