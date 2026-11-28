@@ -1,5 +1,9 @@
 # Decrypted Packet Capture Design
 
+**Implemented design record.** See the [capture and analysis guide](../../python/README.md#capture-and-analysis)
+for current usage and the [implementation notes](#implementation-notes) for
+changes made during implementation.
+
 ## Goal
 
 Turn the relay's packet capture into an independent, per-packet record of
@@ -8,9 +12,8 @@ packet the relay sent or received on a traced connection, the analysis learns
 the capture time, the packet number space and number, and the STREAM frames it
 carried. That gives:
 
-- the acceptance check of the socket-bounded packet lifecycle design
-  (`2026-10-03-socket-bounded-packet-lifecycle-design.md`), which compares each
-  trace packet with its wire observation;
+- the acceptance check of the [socket-bounded packet lifecycle design](2026-10-03-socket-bounded-packet-lifecycle-design.md),
+  which compares each trace packet with its wire observation;
 - a per-object wire metric, computed with the same coverage rule as the trace
   metrics, from capture times instead of trace times;
 - checks on every run that the trace's packets, frames, and send outcomes agree
@@ -124,7 +127,7 @@ dependency. GSO boundaries must be proved by authentication, as described below.
 Tshark 4.6.8 can split GSO sends using repeated connection IDs, but it commits
 to the first matching boundary before authenticating it. A valid encrypted
 packet containing a false match fails to decode, although tshark exits
-successfully. The [decoder replacement investigation](../research/quic-decoder-replacement.md)
+successfully. The [decoder replacement investigation](../quic-decoder-replacement.md)
 records exact agreement on three retained captures and this counterexample.
 Keeping one decoder preserves authenticated boundary recovery and the analyzer's
 strict error rules. Tshark remains a candidate independent cross-check for

@@ -1,5 +1,9 @@
 # Socket-Bounded Packet Lifecycle Design
 
+**Implemented design record.** See the [instrumentation contract](../../moq-trace/AGENTS.md#boundaries)
+for the current boundaries and the [implementation notes](#implementation-notes)
+for changes made during implementation.
+
 ## Goal
 
 Make the QUIC-inclusive object metrics measure the same interval in every
@@ -498,7 +502,7 @@ for cloudflare-moq-rs (79 bytes) and google-quiche (59 bytes), and nothing in
 the pcap revealed the mistake. Burst grouping is therefore not used for
 acceptance in any form.
 
-The decryption design (`2026-10-03-pcap-decryption-design.md`) provides:
+The [decryption design](2026-10-03-pcap-decryption-design.md) provides:
 
 - **Key logs** from the bench peers, which hold the same secrets as the relay
   for every relay connection, so no relay changes.

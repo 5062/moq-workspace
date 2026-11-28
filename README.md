@@ -14,7 +14,7 @@ experiments run on.
 | `profiles/` | One `just bench` launch profile per relay |
 | `moq-trace.toml` | The bench suite: the profiles, the peers, and the protocol every relay negotiates |
 | `experiments/` | Host configurations for distributed runs |
-| `docs/` | The relay processing taxonomy and cross-implementation plans |
+| [`docs/`](docs/README.md) | Relay measurement references, proposals, and design history |
 | `draft/` | Notes outside the toolkit's scope |
 
 The submodules:

@@ -1,5 +1,8 @@
 # QUIC-Inclusive Object Metrics Design
 
+**Superseded design.** See the [analysis guide](../../python/README.md#capture-and-analysis)
+for the current capture format and metrics.
+
 ## Goal
 
 Measure relay latency at both the MoQ object layer and the QUIC packet layer

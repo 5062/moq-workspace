@@ -7,7 +7,7 @@ validation. Production code and dependencies are unchanged by this research.
 
 ## Required behavior
 
-The local [capture design](../specs/2026-10-03-pcap-decryption-design.md) and
+The [capture design record](archive/2026-10-03-pcap-decryption-design.md) and
 `quic.py` require NSS key-log loading, TLS hello reassembly, QUIC v1 packet
 numbers and lengths, STREAM IDs and half-open ranges, strict rejection of
 undecodable packets or unknown frames, greased fixed bits, and authenticated

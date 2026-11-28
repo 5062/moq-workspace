@@ -1,5 +1,9 @@
 # Analysis Artifact Schema v2 Design
 
+**Superseded design.** The [artifact reader](../../python/src/moq_trace/analysis/artifact.py)
+defines the current schema version, and the [SQL files](../../python/src/moq_trace/sql/)
+define the tables.
+
 ## Goal
 
 Revise the DuckDB artifact that `moq-trace analyze` publishes so that:

@@ -9,7 +9,7 @@ common responsibility boundary across moq-dev/moq, Cloudflare moq-rs, and Google
 QUICHE. Separate MoQ processing, transport API execution, and forwarding latency.
 Do not make implementation-specific lock timing a prerequisite.
 
-Use the [relay processing taxonomy](../research/relay-processing-taxonomy.md) as
+Use the [relay processing taxonomy](../relay-processing-taxonomy.md) as
 a coverage checklist. Verify current source revisions before placing hooks; its
 historical symbol mappings are not the contract.
 
