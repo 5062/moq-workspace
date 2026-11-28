@@ -23,6 +23,7 @@ quic-trace = { path = "moq-trace/crates/quic-trace" }
 quinn = { path = "deps/quinn/quinn" }
 quinn-proto = { path = "deps/quinn/quinn-proto" }
 web-transport = { path = "deps/web-transport/rs/web-transport" }
+web-transport-proto = { path = "deps/web-transport/rs/web-transport-proto" }
 web-transport-quinn = { path = "deps/web-transport/rs/web-transport-quinn" }
 web-transport-trait = { path = "deps/web-transport/rs/web-transport-trait" }
 
@@ -42,5 +43,6 @@ quinn-proto = { path = "deps/quinn/quinn-proto" }
 
 [patch."https://github.com/5062/web-transport"]
 web-transport = { path = "deps/web-transport/rs/web-transport" }
+web-transport-proto = { path = "deps/web-transport/rs/web-transport-proto" }
 web-transport-quinn = { path = "deps/web-transport/rs/web-transport-quinn" }
 web-transport-trait = { path = "deps/web-transport/rs/web-transport-trait" }

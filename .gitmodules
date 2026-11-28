@@ -13,7 +13,7 @@
 [submodule "deps/web-transport"]
 	path = deps/web-transport
 	url = https://github.com/5062/web-transport.git
-	branch = moq-trace/web-transport-quinn-v0.11.11
+	branch = moq-trace/web-transport-quinn-0.12
 [submodule "relays/cloudflare-moq-rs"]
 	path = relays/cloudflare-moq-rs
 	url = https://github.com/5062/moq-rs.git

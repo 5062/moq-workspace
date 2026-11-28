@@ -27,7 +27,7 @@ The submodules:
 | `relays/google-quiche/` | [5062/quiche](https://github.com/5062/quiche) | `moq-trace` |
 | `relays/facebook-moxygen/` | [5062/moxygen](https://github.com/5062/moxygen) | `moq-trace` |
 | `deps/quinn/` | [5062/quinn](https://github.com/5062/quinn) | `moq-trace/quinn-0.11` |
-| `deps/web-transport/` | [5062/web-transport](https://github.com/5062/web-transport) | `moq-trace/web-transport-quinn-v0.11.11` |
+| `deps/web-transport/` | [5062/web-transport](https://github.com/5062/web-transport) | `moq-trace/web-transport-quinn-0.12` |
 | `deps/mvfst/` | [5062/mvfst](https://github.com/5062/mvfst) | `moq-trace` |
 
 ## Setup
