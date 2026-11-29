@@ -178,8 +178,7 @@ submodules = ["moq-trace", "deps/quinn"]   # every host
 ```
 
 The hosts fetch from the remotes, so commit and push the checkout and its
-submodules first; a bench refuses to start while tracked files have uncommitted
-changes, and a host's checkout fails rather than overwrite changes made on the
+submodules first; uncommitted changes do not reach the hosts, and a host's checkout fails rather than overwrite changes made on the
 host. A `run` configuration syncs the same way through a `[sync]` table with
 `repository`, `revision`, `submodules`, and, for the relay's host,
 `relay_root` and `relay_submodules`.

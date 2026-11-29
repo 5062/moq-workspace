@@ -108,8 +108,7 @@ profile's `relay_build`, which runs the relay's `just build-*` recipe, and the
 peers with `just build-moq-bench`.
 
 The hosts fetch the commit and its submodules' commits from GitHub, so push
-before a distributed run. A bench refuses to start while tracked files here have
-uncommitted changes, which the hosts would not see.
+before a distributed run. Uncommitted changes here do not reach the hosts.
 
 ## Inspecting traces
 

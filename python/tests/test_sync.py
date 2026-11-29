@@ -117,19 +117,15 @@ class SyncScriptTests(unittest.TestCase):
 
 
 class RevisionTests(unittest.TestCase):
-    """The commit remote hosts are brought to is the controller's, and only a clean one."""
+    """The commit remote hosts are brought to is the controller's HEAD."""
 
-    def test_the_revision_is_head_and_uncommitted_changes_are_refused(self) -> None:
+    def test_the_revision_is_head_even_with_uncommitted_changes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = _repository(pathlib.Path(directory) / "suite", {"tracked": "one\n"})
             loaded = suite.Suite(profiles=root, protocol="p", root=root)
-            # Untracked files, such as build output, do not reach a host either way.
             (root / "untracked").write_text("x\n")
-            self.assertEqual(suite.revision(loaded), _git(root, "rev-parse", "HEAD"))
-
             (root / "tracked").write_text("two\n")
-            with self.assertRaisesRegex(ValueError, r"uncommitted changes \(tracked\); .*commit and push first"):
-                suite.revision(loaded)
+            self.assertEqual(suite.revision(loaded), _git(root, "rev-parse", "HEAD"))
 
 
 if __name__ == "__main__":

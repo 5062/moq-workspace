@@ -43,8 +43,7 @@ class Suite(StrictModel):
 def revision(suite: Suite) -> str:
     """The commit the suite's checkout is at, which remote hosts are brought to.
 
-    Uncommitted changes to tracked files, the submodules' included, would make
-    the hosts build different code than this checkout, so they are refused.
+    Uncommitted changes are not seen by the hosts, which build the commit.
     """
 
     def git(*args: str) -> str:
@@ -56,12 +55,6 @@ def revision(suite: Suite) -> str:
             detail = getattr(error, "stderr", "") or error
             raise ValueError(f"cannot read the commit of {suite.root}: {detail}") from error
 
-    changed = git("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=untracked").splitlines()
-    if changed:
-        listed = ", ".join(line[3:] for line in changed[:5]) + (", ..." if len(changed) > 5 else "")
-        raise ValueError(
-            f"{suite.root} has uncommitted changes ({listed}); remote hosts check out commits, so commit and push first"
-        )
     return git("rev-parse", "HEAD").strip()
 
 
