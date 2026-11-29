@@ -4,6 +4,7 @@ import unittest
 
 from moq_trace.capture import hosts, local, lttng
 from moq_trace.errors import CaptureError
+from moq_trace.metadata import TRACE_EVENT_SETS
 
 
 class _LttngHost(local.LocalHost):
@@ -35,6 +36,20 @@ class LttngTests(unittest.IsolatedAsyncioTestCase):
         # Every event names its process and thread.
         self.assertEqual([call[-1] for call in host.calls if call[0] == "add-context"], ["vpid", "vtid"])
         self.assertEqual(host.calls[-1], ("destroy", session.name))
+
+    async def test_the_session_enables_only_the_events_it_is_given(self) -> None:
+        host = _LttngHost()
+        session = lttng.LttngSession(host, "/runs/trace")
+        await session.open()
+        await session.start([123], TRACE_EVENT_SETS["latency"])
+
+        self.assertEqual(
+            [call[-1] for call in host.calls if call[0] == "enable-event"],
+            [
+                "moq_trace:moq_object_end,moq_trace:moq_object_start,quic_trace:quic_packet_end,"
+                "quic_trace:quic_packet_start,quic_trace:quic_stream_frame"
+            ],
+        )
 
     async def test_the_provider_check_asks_lttng_for_xml_and_times_out(self) -> None:
         host = _LttngHost()

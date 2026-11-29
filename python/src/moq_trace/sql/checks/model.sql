@@ -43,7 +43,8 @@ UNION ALL
 -- An RX packet starts when the read that returned its datagram completes, and a
 -- TX packet ends when the send that accepted it completes. The queue phases mark
 -- those boundaries, so a successful packet without one was traced with other
--- boundaries and cannot be measured with these.
+-- boundaries and cannot be measured with these. A trace recorded without packet
+-- phases (`$packet_phases` false) cannot show the boundaries, so it skips both.
 SELECT 'successful RX packets without one read_queue phase starting at the packet start', count(*)
 FROM model.packets AS packet
 LEFT JOIN (
@@ -51,7 +52,7 @@ LEFT JOIN (
          count(*) FILTER (outcome = 'success') AS successes, min(start_ns) AS start_ns
   FROM packet_phase_intervals WHERE phase = 'read_queue' GROUP BY ALL
 ) AS queue USING (trace_id)
-WHERE packet.direction = 'rx' AND packet.outcome = 'success'
+WHERE $packet_phases AND packet.direction = 'rx' AND packet.outcome = 'success'
   AND (queue.phases IS DISTINCT FROM 1 OR queue.successes <> 1 OR queue.start_ns <> packet.start_ns)
 UNION ALL
 SELECT 'successful TX packets without one send_queue phase ending at the packet end', count(*)
@@ -61,7 +62,7 @@ LEFT JOIN (
          count(*) FILTER (outcome = 'success') AS successes, max(end_ns) AS end_ns
   FROM packet_phase_intervals WHERE phase = 'send_queue' GROUP BY ALL
 ) AS queue USING (trace_id)
-WHERE packet.direction = 'tx' AND packet.outcome = 'success'
+WHERE $packet_phases AND packet.direction = 'tx' AND packet.outcome = 'success'
   AND (queue.phases IS DISTINCT FROM 1 OR queue.successes <> 1 OR queue.end_ns <> packet.end_ns)
 UNION ALL
 -- A nested phase is subtracted from the work phase around it, which is only

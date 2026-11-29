@@ -135,7 +135,7 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
 
         session = session_class.return_value
         self.assertEqual(result.trace, self._config().output / "trace")
-        session.start.assert_awaited_once_with([result.relay_pid])
+        session.start.assert_awaited_once_with([result.relay_pid], None)
         self.assertEqual(session.track.await_args_list, [mock.call(result.pids[1]), mock.call(result.pids[2])])
         session.finish.assert_awaited_once()
 

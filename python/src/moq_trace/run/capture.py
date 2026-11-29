@@ -15,6 +15,7 @@ from ..capture.hosts import Clock, Host, Process
 from ..capture.lttng import LttngSession
 from ..errors import CaptureError
 from ..manifest import MANIFEST, QLOG_ENVIRONMENT, NetworkManifest
+from ..metadata import TRACE_EVENT_SETS
 from . import tls
 from .config import ExperimentConfig
 from .monitoring import Monitoring
@@ -209,7 +210,7 @@ class CaptureSession:
         if self.session is not None:
             _log.info("waiting for the relay's trace providers, then starting the trace")
             await self.session.wait_for_provider(relay_pid)
-            await self.session.start([relay_pid])
+            await self.session.start([relay_pid], TRACE_EVENT_SETS[self.config.trace_events])
         self.relay_pid = relay_pid
         self.tracked.append(relay_pid)
 

@@ -26,6 +26,9 @@ _DUPLICATES = (
     ("model.coverage_packets", "checks/samples", "coverage packets listed twice for one object"),
 )
 
+# The parameters a check query takes, as the analyzer passes them for a full trace.
+_PARAMETERS = {"checks/model": {"packet_phases": True}}
+
 
 class DuplicateCheckTests(ModelCase):
     """The check queries reject what a key on each table would have."""
@@ -42,7 +45,7 @@ class DuplicateCheckTests(ModelCase):
             "INSERT INTO model.send_blocked VALUES (1, 2, NULL, 'congestion_window', 220000, 230000)"
         )
         for check in ("checks/processes", "checks/raw", "checks/model", "checks/window", "checks/samples"):
-            sql.check(self.connection, check)
+            sql.check(self.connection, check, _PARAMETERS.get(check))
 
     def test_every_check_rejects_a_repeated_row(self) -> None:
         for table, check, defect in _DUPLICATES:
@@ -52,7 +55,7 @@ class DuplicateCheckTests(ModelCase):
                 try:
                     self.connection.execute(f"INSERT INTO {table} SELECT * FROM {table} LIMIT 1")
                     with self.assertRaisesRegex(TraceError, f"{defect}: 1"):
-                        sql.check(self.connection, check)
+                        sql.check(self.connection, check, _PARAMETERS.get(check))
                 finally:
                     self.connection.execute("ROLLBACK")
 

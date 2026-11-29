@@ -8,7 +8,7 @@ import shutil
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from .. import labels
-from ..metadata import TransportProfile
+from ..metadata import TraceEvents, TransportProfile
 
 
 class StrictModel(BaseModel):
@@ -145,6 +145,9 @@ class ExperimentConfig(StrictModel):
     # Off runs the same workload without an LTTng session, retaining logs and
     # monitoring sidecars without a latency analysis artifact.
     trace: bool = True
+    # Which provider events the trace records; see `metadata.TRACE_EVENT_SETS`.
+    # `latency` cuts tracing overhead to what the read-to-send span needs.
+    trace_events: TraceEvents = "full"
     # Record a full packet capture of the relay's port with tcpdump, which needs
     # passwordless sudo, and have the peers log their TLS secrets. The analysis
     # derives throughput per direction from it, and decrypts it to check the trace
@@ -201,4 +204,6 @@ class ExperimentConfig(StrictModel):
             raise ValueError("relay_url is required when a peer runs on another host than a local relay")
         if relay is not None and relay.binary is not None:
             raise ValueError("hosts.relay.binary is not used; set relay_bin, which a remote relay resolves on its host")
+        if self.transport_profile == "quinn" and self.trace_events != "full":
+            raise ValueError("the quinn transport profile requires packet phases, which only full trace events record")
         return self

@@ -185,6 +185,7 @@ async def run(config: ExperimentConfig, pool: SshPool) -> pathlib.Path:
         expected_pids=capture.pids,
         pid=capture.relay_pid,
         transport_profile=config.transport_profile,
+        trace_events=config.trace_events,
         protocol=config.protocol,
         relay_cpu=config.relay_cpu,
         binaries=binaries,

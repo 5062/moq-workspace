@@ -64,8 +64,8 @@ def _row_summary(
     return tuple(max(float(value), _FLOOR_US) for value in summary[1])
 
 
-def _draw_breakdown(axis: Axes, runs: Sequence[PlotRun]) -> None:
-    """Draw every present row as a quantile box per run on a log time axis."""
+def _draw_breakdown(axis: Axes, runs: Sequence[PlotRun]) -> bool:
+    """Draw every present row as a quantile box per run on a log time axis, and return whether any was."""
 
     band = 0.8 / len(runs)
     ticks: list[float] = []
@@ -102,7 +102,7 @@ def _draw_breakdown(axis: Axes, runs: Sequence[PlotRun]) -> None:
             labels.append(f"    {row.label}")
             y += 1
     if not ticks:
-        raise ValueError("cannot plot a breakdown without any phase samples")
+        return False
     axis.set_yticks(ticks, labels)
     for tick in axis.get_yticklabels():
         if not tick.get_text().startswith(" "):
@@ -125,6 +125,7 @@ def _draw_breakdown(axis: Axes, runs: Sequence[PlotRun]) -> None:
             fontsize=8,
             fontweight="bold",
         )
+    return True
 
 
 def plot_breakdown(
@@ -132,16 +133,19 @@ def plot_breakdown(
     title: str,
     subtitle: str,
     runs: Sequence[PlotRun],
-) -> None:
-    """Render processing-phase quantiles for one or more runs."""
+) -> bool:
+    """Render processing-phase quantiles for one or more runs, unless no run recorded a phase."""
 
     if not runs:
         raise ValueError("a breakdown figure requires at least one run")
     rows = sum(len(rows) + 1 for _section, rows in _SECTIONS)
     fig, axis = plt.subplots(figsize=(12, 1.8 + rows * 0.24 * max(1, len(runs) ** 0.5)))
-    _draw_breakdown(axis, runs)
+    if not _draw_breakdown(axis, runs):
+        plt.close(fig)
+        return False
     # Only a comparison needs a legend, to name the run behind each color.
     if len(runs) > 1:
         handles = [Patch(color=f"C{index}", label=run.label) for index, run in enumerate(runs)]
         axis.legend(handles=handles, loc="lower right", fontsize=8)
     save_figure(fig, path, f"{title} | {subtitle}")
+    return True

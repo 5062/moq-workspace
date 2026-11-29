@@ -217,7 +217,7 @@ def default_output(relays: Sequence[str], settings: Mapping[str, Any], sweep: Sw
         if isinstance(value, bool):
             parts.append(flag if value else f"no-{flag}")
         # The relay's CPUs arrive as the text written, such as `3-10`.
-        elif isinstance(value, int | float) or name == "relay_cpu":
+        elif isinstance(value, int | float) or name in ("relay_cpu", "trace_events"):
             parts.append(f"{flag}-{value}")
     if sweep is not None:
         parts.append(f"{sweep.dimension.replace('_', '-')}-{'-'.join(map(str, sweep.values))}")

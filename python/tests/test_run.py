@@ -18,6 +18,7 @@ from moq_trace.analysis.artifact import open_artifact
 from moq_trace.decode import ctf
 from moq_trace.errors import TraceError
 from moq_trace.metadata import Window, Workload
+from moq_trace.plot.render import render
 
 
 class RunTests(ModelCase):
@@ -157,6 +158,52 @@ class RunTests(ModelCase):
                     ).fetchone()[0],
                     1,
                 )
+
+    def _publish(self, output: pathlib.Path, trace_events: str) -> None:
+        with mock.patch.object(ctf, "batches", self.batches):
+            run(
+                pathlib.Path("unused.ctf"),
+                output,
+                workload=Workload(object_size=16, subscribers=1),
+                window=Window(warmup_seconds=0, cooldown_seconds=0),
+                trace_events=trace_events,
+            )
+
+    def test_the_latency_event_set_measures_the_same_spans_without_phases(self) -> None:
+        self.object_start(1, "rx", 1)
+        self.object_start(2, "tx", 2)
+        self.packet(3, "rx", 1)
+        self.packet(4, "tx", 2)
+        self.object_phase(1, 1, "payload_read", 120_000, 190_000)
+        self.object_phase(2, 1, "payload_write", 220_000, 290_000)
+        spans = "SELECT metric, value_ns FROM metrics.samples WHERE rx_trace_id IS NOT NULL ORDER BY metric"
+        with tempfile.TemporaryDirectory() as directory:
+            full = pathlib.Path(directory) / "full" / "analysis.duckdb"
+            self._publish(full, "full")
+            with self.assertRaisesRegex(TraceError, "outside its set: moq_object_phase, quic_packet_phase"):
+                self._publish(pathlib.Path(directory) / "rejected.duckdb", "latency")
+            for name in ("moq_object_phase", "quic_packet_phase"):
+                self.connection.execute(f"DELETE FROM raw.{name}")
+            # Without its queue phases, a full trace no longer shows its socket boundaries.
+            with self.assertRaisesRegex(TraceError, "without one read_queue phase"):
+                self._publish(pathlib.Path(directory) / "unbounded.duckdb", "full")
+            latency = pathlib.Path(directory) / "latency" / "analysis.duckdb"
+            self._publish(latency, "latency")
+            with open_artifact(full, "run") as reference, open_artifact(latency, "run") as artifact:
+                self.assertEqual(reference.metadata.trace_events, "full")
+                self.assertEqual(artifact.metadata.trace_events, "latency")
+                self.assertEqual(artifact.metadata.transport_capabilities.packet_phases, ())
+                measured = dict(artifact.connection.execute(spans).fetchall())
+                expected = {
+                    metric: value
+                    for metric, value in reference.connection.execute(spans).fetchall()
+                    if metric in measured
+                }
+                self.assertEqual(measured, expected)
+                self.assertLessEqual({"full_span", "quic_full_span", "read_to_moq", "moq_to_send"}, measured.keys())
+                self.assertNotIn("moq_tx_work", measured)
+            render(latency)
+            self.assertTrue(any((latency.parent / "plots").glob("*.png")))
 
     def test_quinn_profile_requires_quinn_phases(self) -> None:
         """The strict profile keeps Quinn packet processing diagnostics honest."""

@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from xml.etree import ElementTree
 
 from ..errors import CaptureError
@@ -82,8 +82,11 @@ class LttngSession:
 
         await self._lttng("track", "--userspace", "--session", self.name, f"--vpid={pid}")
 
-    async def start(self, pids: Sequence[int] | None) -> None:
-        """Restrict recording to the given processes, or record every process, and start the session."""
+    async def start(self, pids: Sequence[int] | None, events: Collection[str] | None = None) -> None:
+        """Restrict recording to the given processes, or record every process, and start the session.
+
+        `events` names the `provider:event` pairs to record, and None records every event of both providers.
+        """
 
         if pids is not None:
             await self._lttng("untrack", "--userspace", "--session", self.name, "--vpid", "--all")
@@ -94,8 +97,11 @@ class LttngSession:
         # The thread tells transport work run inside a MoQ call apart from the
         # same work run in parallel on another thread.
         await self._lttng("add-context", *channel, "--type", "vtid")
-        await self._lttng("enable-event", *channel, "moq_trace:*")
-        await self._lttng("enable-event", *channel, "quic_trace:*")
+        if events is None:
+            await self._lttng("enable-event", *channel, "moq_trace:*")
+            await self._lttng("enable-event", *channel, "quic_trace:*")
+        else:
+            await self._lttng("enable-event", *channel, ",".join(sorted(events)))
         await self._lttng("start", self.name)
 
     async def finish(self) -> None:

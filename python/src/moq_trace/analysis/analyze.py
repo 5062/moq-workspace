@@ -16,12 +16,14 @@ from ..decode import ctf
 from ..errors import TraceError
 from ..manifest import read_manifest
 from ..metadata import (
+    TRACE_EVENT_SETS,
     Binaries,
     CommandSet,
     Counts,
     NetworkCapabilities,
     Processes,
     RunMetadata,
+    TraceEvents,
     TransportCapabilities,
     TransportProfile,
     Window,
@@ -110,6 +112,24 @@ def _ingest(
     return captured
 
 
+def _reject_undeclared_events(connection: duckdb.DuckDBPyConnection, trace_events: TraceEvents) -> None:
+    """Reject a trace holding an event its declared event set leaves out.
+
+    A metric that needs an undeclared event would otherwise be measured from
+    whatever part of it the capture happened to enable.
+    """
+
+    declared = TRACE_EVENT_SETS[trace_events]
+    if declared is None:
+        return
+    allowed = {event.partition(":")[2] for event in declared}
+    extra = [
+        name for name in ctf.SCHEMAS if name not in allowed and _count(connection, f"SELECT count(*) FROM raw.{name}")
+    ]
+    if extra:
+        raise TraceError(f"{trace_events} trace holds events outside its set: {', '.join(extra)}")
+
+
 def _captured_pids(connection: duckdb.DuckDBPyConnection) -> tuple[int, ...]:
     """Return every process the capture recorded, in ascending order."""
 
@@ -153,8 +173,11 @@ def _select_process(
     return pid
 
 
-def _validate_raw(connection: duckdb.DuckDBPyConnection) -> None:
-    """Check raw boundaries, store paired relations, then check their invariants."""
+def _validate_raw(connection: duckdb.DuckDBPyConnection, trace_events: TraceEvents = "full") -> None:
+    """Check raw boundaries, store paired relations, then check their invariants.
+
+    `trace_events` says whether packet phases were recorded, which the socket boundary checks need.
+    """
 
     sql.check(connection, "checks/raw")
     connection.execute(sql.read("model/schema"))
@@ -168,7 +191,7 @@ def _validate_raw(connection: duckdb.DuckDBPyConnection) -> None:
         "GROUP BY event ORDER BY event"
     )
     phases.register(connection)
-    sql.check(connection, "checks/model")
+    sql.check(connection, "checks/model", {"packet_phases": trace_events == "full"})
 
 
 def _select_window(
@@ -394,6 +417,7 @@ def _write_run_metadata(
     workload: Workload,
     window: Window,
     transport_profile: TransportProfile,
+    trace_events: TraceEvents,
     protocol: str | None,
     relay_cpu: tuple[int, ...] | None,
     binaries: Binaries | None,
@@ -409,6 +433,7 @@ def _write_run_metadata(
             workload=workload,
             window=window,
             transport_profile=transport_profile,
+            trace_events=trace_events,
             transport_capabilities=TransportCapabilities(
                 packet_phases=tuple(
                     phase
@@ -460,6 +485,7 @@ def run(
     expected_pids: Collection[int] | None = None,
     pid: int | None = None,
     transport_profile: TransportProfile = "generic",
+    trace_events: TraceEvents = "full",
     protocol: str | None = None,
     relay_cpu: tuple[int, ...] | None = None,
     binaries: Binaries | None = None,
@@ -482,7 +508,9 @@ def run(
     `network` names the manifest of a packet capture and qlog taken beside the
     trace. Their measurements are placed on the same time axis as the latency
     samples. `monitoring` supplies the runner's already-trimmed workload window
-    if no object in the trace reached full fanout.
+    if no object in the trace reached full fanout. `trace_events` names the event
+    set the capture enabled: a trace holding any other event is rejected, and
+    metrics whose events were not recorded have no samples.
     """
 
     if output.exists():
@@ -495,8 +523,9 @@ def run(
         with duckdb.connect(str(database)) as connection:
             connection.execute(sql.read("model/macros"))
             captured = _ingest(connection, input_path, expected_pids)
+            _reject_undeclared_events(connection, trace_events)
             analyzed = _select_process(connection, pid, captured)
-            _validate_raw(connection)
+            _validate_raw(connection, trace_events)
             origin = _select_window(
                 connection,
                 object_size=workload.object_size,
@@ -534,6 +563,7 @@ def run(
                 workload=workload,
                 window=window,
                 transport_profile=transport_profile,
+                trace_events=trace_events,
                 protocol=protocol,
                 relay_cpu=relay_cpu,
                 binaries=binaries,

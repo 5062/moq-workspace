@@ -22,6 +22,7 @@ def run_metadata(**overrides) -> RunMetadata:
         "workload": Workload(subscribers=1, object_size=1024),
         "window": Window(warmup_seconds=0.0, cooldown_seconds=0.0),
         "transport_profile": "generic",
+        "trace_events": "full",
         "transport_capabilities": TransportCapabilities(packet_phases=()),
         "counts": Counts(
             groups=1,

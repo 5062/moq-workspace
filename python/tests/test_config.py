@@ -97,6 +97,13 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(command.subscriber[command.subscriber.index("--client-connect") + 1], config.relay_url)
         self.assertEqual(command.publisher[command.publisher.index("--client-connect") + 1], "https://localhost:4443")
 
+    def test_the_quinn_profile_needs_every_event(self) -> None:
+        settings = {"protocol": PROTOCOL, "output": pathlib.Path("run"), "relay_args": ()}
+        self.assertEqual(ExperimentConfig(**settings).trace_events, "full")
+        self.assertEqual(ExperimentConfig(**settings, trace_events="latency").trace_events, "latency")
+        with self.assertRaisesRegex(ValidationError, "quinn transport profile requires packet phases"):
+            ExperimentConfig(**settings, transport_profile="quinn", trace_events="latency")
+
     def test_local_binaries_are_absolute_before_working_directory_changes(self) -> None:
         config = ExperimentConfig(
             protocol=PROTOCOL,

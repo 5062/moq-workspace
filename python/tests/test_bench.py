@@ -360,6 +360,15 @@ class SuiteTests(unittest.TestCase):
         self.assertFalse(args.trace)
         self.assertEqual(args.fps, 60)
         self.assertIsNone(args.subscribers)
+        self.assertIsNone(args.trace_events)
+
+    def test_a_trace_event_set_is_chosen_by_name_and_names_the_output(self) -> None:
+        args = cli.parser().parse_args(["bench", "--relay", "alpha", "--trace-events", "latency"])
+        self.assertEqual(args.trace_events, "latency")
+        with self.assertRaises(SystemExit):
+            cli.parser().parse_args(["bench", "--relay", "alpha", "--trace-events", "some"])
+        name = bench.default_output(["a"], {"trace_events": "latency"}).name
+        self.assertTrue(name.endswith("-a-trace-events-latency"), name)
 
 
 if __name__ == "__main__":

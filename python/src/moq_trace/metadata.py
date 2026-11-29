@@ -18,6 +18,26 @@ from pydantic import BaseModel, ConfigDict, Field
 # with the experiment configuration so both name the same closed set.
 TransportProfile = Literal["generic", "quinn"]
 
+# The events a capture enables. `full` records every event the providers emit.
+# `latency` records only what each copy's read-to-send span needs: object
+# lifecycles, packet lifecycles, and the STREAM frames that join them, so it
+# measures phases, socket calls, and send-blocked intervals not at all. Shared
+# with the capture, which enables these events, and the analysis, which rejects
+# a trace holding any other.
+TraceEvents = Literal["full", "latency"]
+TRACE_EVENT_SETS: dict[TraceEvents, frozenset[str] | None] = {
+    "full": None,
+    "latency": frozenset(
+        {
+            "moq_trace:moq_object_start",
+            "moq_trace:moq_object_end",
+            "quic_trace:quic_packet_start",
+            "quic_trace:quic_packet_end",
+            "quic_trace:quic_stream_frame",
+        }
+    ),
+}
+
 # The workload dimensions a comparison can vary. Shared with the bench sweep,
 # because a comparison writes the value it varied straight into its artifact.
 ComparisonDimension = Literal["subscribers", "object_size", "objects_per_group"]
@@ -138,6 +158,7 @@ class RunMetadata(ArtifactModel):
     workload: Workload
     window: Window
     transport_profile: TransportProfile
+    trace_events: TraceEvents
     transport_capabilities: TransportCapabilities
     counts: Counts
     processes: Processes

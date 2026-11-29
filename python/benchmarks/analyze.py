@@ -70,6 +70,7 @@ def measure(args: argparse.Namespace) -> dict:
             window=metadata.window,
             pid=metadata.processes.analyzed_pid,
             transport_profile=metadata.transport_profile,
+            trace_events=metadata.trace_events,
             network=args.network,
         )
     timings["analysis"] = time.perf_counter() - started

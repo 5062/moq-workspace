@@ -13,6 +13,7 @@ import typing
 from pydantic import ValidationError
 
 from ..errors import ExperimentError, MoqTraceError
+from ..metadata import TraceEvents
 from .config import ExperimentConfig, Hosts
 from .suite import FILE as SUITE_FILE
 from .tcpdump import take_sudo_password
@@ -121,6 +122,11 @@ def parser() -> argparse.ArgumentParser:
         help="Capture and analyze LTTng traces. --no-trace keeps logs and monitoring sidecars (default: on).",
     )
     bench.add_argument(
+        "--trace-events",
+        choices=typing.get_args(TraceEvents),
+        help="Record every provider event, or only those the read-to-send latency needs (default: full).",
+    )
+    bench.add_argument(
         "--output",
         type=pathlib.Path,
         help="Directory holding one subdirectory per relay. Defaults to a path under artifacts/ "
@@ -186,6 +192,12 @@ def parser() -> argparse.ArgumentParser:
         choices=("generic", "quinn"),
         default="generic",
         help="Require implementation-specific transport metrics (default: generic).",
+    )
+    analyze.add_argument(
+        "--trace-events",
+        choices=typing.get_args(TraceEvents),
+        default="full",
+        help="The event set the trace was recorded with; other events reject it (default: full).",
     )
 
     analyze.add_argument(
@@ -271,6 +283,7 @@ def _run(args: argparse.Namespace) -> None:
             expected_pids=args.expected_pid,
             pid=args.pid,
             transport_profile=args.transport_profile,
+            trace_events=args.trace_events,
             network=args.network,
             monitoring=args.monitoring,
         )
@@ -316,6 +329,8 @@ def _run(args: argparse.Namespace) -> None:
 
         names = [*_BENCH_SETTINGS, *_BENCH_SWITCHES]
         settings = {name: getattr(args, name) for name in names if getattr(args, name) is not None}
+        if args.trace_events is not None:
+            settings["trace_events"] = args.trace_events
         # Named before `trace` and `hosts` join the settings: only a departure from tracing names the directory.
         output = args.output or default_output(
             args.relay, settings if args.trace else {**settings, "trace": False}, args.sweep

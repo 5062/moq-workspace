@@ -197,6 +197,16 @@ directory under `workdir` (`~/moq-trace-runs` by default) for inspection.
 the peers' logs and monitoring sidecars and summary, but produce no latency
 analysis artifact, so they are left out of any comparison.
 
+`--trace-events latency` (or `trace_events = "latency"`) records only object
+lifecycles, packet lifecycles, and STREAM frames: what `full_span`,
+`quic_full_span`, `read_to_moq`, and `moq_to_send` need. It skips the phase,
+socket, and send-blocked events, which make up most of a full trace, so it
+perturbs the relay less. Metrics and figures built from the skipped events are
+left out, and so are the checks that packet boundaries sit at the socket calls.
+Run a relay with the default `full` set at the same pin to check those. The
+artifact records its set, and `moq-trace analyze --trace-events` rejects a trace
+holding any event outside it. The `quinn` transport profile needs `full`.
+
 Every run samples the relay process's user/system CPU counters and approximate
 resident memory once per second. `--monitor-peers` also samples the publisher and
 subscriber processes, including on SSH hosts. One persistent stdlib Python
