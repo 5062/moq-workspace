@@ -1,5 +1,6 @@
 # Run through the workspace shell: `nix develop --command just <recipe>`.
-# The workspace shell runs experiments; each component builds in its own shell.
+# The workspace shell runs experiments and builds the Rust forks; the C++ relays
+# build in their own shells.
 
 root := justfile_directory()
 patches := root / ".cargo/patches.toml"
@@ -119,9 +120,11 @@ bench *args: decoder
 run *args: decoder
     nix develop {{ root }} --command moq-trace run "$@"
 
-# Lint the traced Rust relays against the pinned toolkit and forks.
+# Lint the traced Rust relays against the pinned toolkit and forks. Only moq-net,
+# which holds moq-dev-moq's hooks: its other crates are upstream code that
+# upstream lints with its own pinned toolchain, not the workspace's.
 clippy-relays:
-    just _cargo relays/moq-dev-moq clippy -p moq-net -p moq-relay --features moq-relay/trace --all-targets -- -D warnings
+    just _cargo relays/moq-dev-moq clippy -p moq-net --features moq-net/trace --all-targets -- -D warnings
     just _cargo relays/cloudflare-moq-rs clippy -p moq-relay-ietf --features trace --all-targets -- -D warnings
 
 # Check that the forks' standalone pins build the code the workspace pins.
@@ -154,9 +157,10 @@ test-trace: install-trace decoder
 # Every check, test, and traced build that a pin bump must pass.
 check-all: check-contract check-tools check-pins check-bench clippy-relays test-relays test-trace build-moq-dev-moq build-cloudflare-moq-rs build-google-quiche build-facebook-moxygen build-moq-bench
 
-# Run cargo in a component's development shell with the workspace patches. A
-# submodule builds in its own shell, and the workspace's own code in the
-# toolkit's, which supplies moq-bench's Rust toolchain. The
+# Run cargo with the workspace patches. A Rust fork builds in the workspace
+# shell, which carries the LTTng and DPDK the traced builds link, so the forks
+# need no shell of their own. The workspace's own code builds in the toolkit's
+# shell, which supplies moq-bench's Rust toolchain. The
 # patches rewrite Cargo.lock to path sources, so the committed lockfile is put
 # back afterwards and a submodule never shows the rewrite as a change. The
 # config follows the subcommand: cargo does not forward a --config given before
@@ -170,6 +174,6 @@ _cargo dir command *args:
     lock=$(mktemp)
     cp Cargo.lock "$lock"
     trap 'mv "$lock" Cargo.lock' EXIT
-    shell=$(git rev-parse --show-toplevel)
-    if [ "$shell" = {{ quote(root) }} ]; then shell={{ quote(trace_shell) }}; fi
+    shell={{ quote(root) }}
+    if [ "$(git rev-parse --show-toplevel)" = {{ quote(root) }} ]; then shell={{ quote(trace_shell) }}; fi
     nix develop "$shell" --command cargo {{ command }} --config {{ patches }} {{ args }}

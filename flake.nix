@@ -13,8 +13,8 @@
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      # Python tooling and its native decoder run here. Instrumented components
-      # retain their own development shells.
+      # Python tooling, its native decoder, and the Rust forks build here. The
+      # C++ relays retain their own development shells.
       devShells = forAll (
         pkgs:
         let
@@ -51,7 +51,7 @@
               pkgs.babeltrace2
               pkgs.clang
               pkgs.pkg-config
-              # The Quinn fork's `dpdk` feature compiles against it.
+              # The Quinn fork's DPDK socket (`QUINN_BUILD_DPDK=1`) compiles against it.
               pkgs.dpdk
               pkgs.rustPlatform.bindgenHook
               python
