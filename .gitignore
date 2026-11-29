@@ -9,3 +9,4 @@ artifacts/
 *.so
 *.egg-info/
 experiments/hosts.toml
+.envrc.local

@@ -10,6 +10,9 @@ install_prefix := root / "moq-trace/target/install"
 # The toolkit's development shell carries the Rust toolchain used by moq-bench.
 trace_shell := root / "moq-trace"
 
+# A 1Password reference in MOQ_TRACE_SUDO_PASSWORD is resolved by `op run` for the runner alone.
+op_run := if env("MOQ_TRACE_SUDO_PASSWORD", "") =~ '^op://' { "op run --" } else { "" }
+
 default:
     @just --list
 
@@ -112,12 +115,12 @@ fix-bench:
 # Run the workspace experiment runner with this workspace's suite.
 [positional-arguments]
 bench *args: decoder
-    nix develop {{ root }} --command moq-trace bench "$@"
+    {{ op_run }} nix develop {{ root }} --command moq-trace bench "$@"
 
 # Run one experiment from TOML configuration, with optional --output.
 [positional-arguments]
 run *args: decoder
-    nix develop {{ root }} --command moq-trace run "$@"
+    {{ op_run }} nix develop {{ root }} --command moq-trace run "$@"
 
 # Lint the traced Rust relays against the pinned toolkit and forks.
 clippy-relays:
