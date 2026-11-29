@@ -120,12 +120,18 @@ bench *args: decoder
 run *args: decoder
     nix develop {{ root }} --command moq-trace run "$@"
 
-# Lint the traced Rust relays against the pinned toolkit and forks. Only moq-net,
-# which holds moq-dev-moq's hooks: its other crates are upstream code that
-# upstream lints with its own pinned toolchain, not the workspace's.
+# Lint the Rust relays against the pinned toolkit and forks: Cloudflare's whole
+# workspace with and without `trace`, and of moq-dev-moq only moq-net, which holds
+# its hooks. moq-dev-moq's other crates are upstream code that upstream lints with
+# its own pinned toolchain, not the workspace's.
 clippy-relays:
     just _cargo relays/moq-dev-moq clippy -p moq-net --features moq-net/trace --all-targets -- -D warnings
-    just _cargo relays/cloudflare-moq-rs clippy -p moq-relay-ietf --features trace --all-targets -- -D warnings
+    just _cargo relays/cloudflare-moq-rs clippy --workspace --all-targets -- -D warnings
+    just _cargo relays/cloudflare-moq-rs clippy --workspace --features moq-relay-ietf/trace --all-targets -- -D warnings
+
+# Lint the Quinn fork, whose fuzz targets build only under `cfg(fuzzing)`.
+clippy-quinn:
+    just _cargo deps/quinn clippy --workspace --exclude fuzz --all-targets -- -D warnings
 
 # Run every relay's tests with tracing compiled in, including the
 # instrumentation's own tests.
@@ -151,7 +157,7 @@ test-trace: install-trace decoder
     nix develop {{ root }} --command bash -c 'cd relays/facebook-moxygen && MOQ_TRACE_PREFIX={{ install_prefix }} MVFST_SOURCE_DIR={{ root }}/deps/mvfst nix develop --command moq_trace/test_trace.sh'
 
 # Every check, test, and traced build that a pin bump must pass.
-check-all: check-contract check-tools check-bench clippy-relays test-relays test-trace build-moq-dev-moq build-cloudflare-moq-rs build-google-quiche build-facebook-moxygen build-moq-bench
+check-all: check-contract check-tools check-bench clippy-relays clippy-quinn test-relays test-trace build-moq-dev-moq build-cloudflare-moq-rs build-google-quiche build-facebook-moxygen build-moq-bench
 
 # Run cargo with the workspace patches. A Rust fork builds in the workspace
 # shell, which carries the LTTng and DPDK the traced builds link, so the forks
