@@ -171,7 +171,10 @@ class CaptureSession:
 
         host = self.placement.host(role)
         directory = self.placement.directory(host)
-        env = dict(self.config.relay_env) if role == "relay" else {}
+        host_config = getattr(self.config.hosts, role)
+        env = dict(host_config.env) if host_config is not None else {}
+        if role == "relay":
+            env.update(self.config.relay_env)
         if role == "subscriber" and self.config.monitor_goodput:
             env["MOQ_BENCH_DELIVERY"] = "1"
         if role == "relay" and self.config.qlog:

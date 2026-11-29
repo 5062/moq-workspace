@@ -41,6 +41,10 @@ class HostConfig(StrictModel):
     # non-interactive PATH lacks it, such as `nix develop ~/moq-trace --command lttng`.
     # Only lttng is wrapped, so the relay's recorded PID stays its own.
     lttng: str = "lttng"
+    # Set in the environment of the role this host runs, under the profile's
+    # `relay_env`, for a setting tied to the host, such as the `LTTNG_HOME` its
+    # `lttng` command uses.
+    env: dict[str, str] = Field(default_factory=dict)
 
     @property
     def reachable_address(self) -> str:

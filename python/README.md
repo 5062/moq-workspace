@@ -140,6 +140,7 @@ all subscribers are connected, so the ramp precedes the measured workload.
 ssh = "me@relay-host"
 address = "10.0.0.1"      # what the peers dial; defaults to the ssh host name
 lttng = "nix --extra-experimental-features 'nix-command flakes' develop ~/moq-workspace/moq-trace --command lttng"   # when lttng is not on the ssh PATH
+env = { LTTNG_HOME = "/tmp/moq-lttng" }  # set for the relay too, under its profile's relay_env
 checkout = "~/moq-workspace"  # the copy of the suite the relays' checkouts are in
 
 [publisher]
