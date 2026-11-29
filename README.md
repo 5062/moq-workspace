@@ -71,17 +71,12 @@ first build also fetches folly, fizz, wangle, and proxygen at the revisions its
 checkout pins, and needs well over 4 GB of memory. Its transport, mvfst, comes
 from `deps/mvfst`, which `just build-facebook-moxygen` passes as
 `MVFST_SOURCE_DIR`, the way the cargo patches replace the Rust forks' sources. A
-standalone traced moxygen build fetches the same fork at the revision in its
-`moq_trace/mvfst-rev.txt`, so commit that file whenever the `deps/mvfst` pin
-moves.
+traced moxygen build requires it.
 
-A fork built outside the workspace builds from the revisions it names: its
-`Cargo.lock`, git revs in its Cargo manifests and configs, and moxygen's
-`mvfst-rev.txt`. `just check-pins` fails when one of those is not in the history
-of the matching submodule's pin or builds different code from it. Fix it in the
-fork, for example with `cargo update -p moq-trace` after the toolkit pin moves,
-then commit. A pin may trail by commits that change nothing it builds. moq-bench
-lives here and always builds through the patches, so it has no standalone pins.
+Every traced build goes through these recipes, so the revisions a Rust fork
+names for its own dependencies, in its `Cargo.lock`, are not kept in step with
+the submodules. The patches replace them here, and a fork built outside the
+workspace may build older toolkit or transport code than the pins.
 
 ## Running benches
 
