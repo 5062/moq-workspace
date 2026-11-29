@@ -133,6 +133,12 @@ clippy-relays:
 clippy-quinn:
     just _cargo deps/quinn clippy --workspace --exclude fuzz --all-targets -- -D warnings
 
+# Lint the web-transport crates the relays build. Its quiche, iroh, noq, and
+# binding crates are upstream code whose native builds the workspace shell does
+# not carry. The fork commits no Cargo.lock, so there is none to restore.
+clippy-web-transport:
+    cd deps/web-transport && nix develop {{ root }} --command cargo clippy -p web-transport -p web-transport-quinn -p web-transport-trait -p web-transport-proto --all-targets --config {{ patches }} -- -D warnings
+
 # Run every relay's tests with tracing compiled in, including the
 # instrumentation's own tests.
 test-relays: install-trace
@@ -157,7 +163,7 @@ test-trace: install-trace decoder
     nix develop {{ root }} --command bash -c 'cd relays/facebook-moxygen && MOQ_TRACE_PREFIX={{ install_prefix }} MVFST_SOURCE_DIR={{ root }}/deps/mvfst nix develop --command moq_trace/test_trace.sh'
 
 # Every check, test, and traced build that a pin bump must pass.
-check-all: check-contract check-tools check-bench clippy-relays clippy-quinn test-relays test-trace build-moq-dev-moq build-cloudflare-moq-rs build-google-quiche build-facebook-moxygen build-moq-bench
+check-all: check-contract check-tools check-bench clippy-relays clippy-quinn clippy-web-transport test-relays test-trace build-moq-dev-moq build-cloudflare-moq-rs build-google-quiche build-facebook-moxygen build-moq-bench
 
 # Run cargo with the workspace patches. A Rust fork builds in the workspace
 # shell, which carries the LTTng and DPDK the traced builds link, so the forks
