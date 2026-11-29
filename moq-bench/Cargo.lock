@@ -1216,7 +1216,7 @@ dependencies = [
 [[package]]
 name = "kio"
 version = "0.5.9"
-source = "git+https://github.com/5062/moq?branch=moq-trace#58f019414c8aba735e370ec65a8f71116b4473c9"
+source = "git+https://github.com/5062/moq?branch=moq-trace#88c5e6a5a5316a098cf9f070cfb2c73e6e69dbc1"
 dependencies = [
  "loom",
  "moq-trace",
@@ -1364,7 +1364,7 @@ dependencies = [
 [[package]]
 name = "moq-native"
 version = "0.19.19"
-source = "git+https://github.com/5062/moq?branch=moq-trace#58f019414c8aba735e370ec65a8f71116b4473c9"
+source = "git+https://github.com/5062/moq?branch=moq-trace#88c5e6a5a5316a098cf9f070cfb2c73e6e69dbc1"
 dependencies = [
  "clap",
  "dns-lookup",
@@ -1402,7 +1402,7 @@ dependencies = [
 [[package]]
 name = "moq-net"
 version = "0.2.22"
-source = "git+https://github.com/5062/moq?branch=moq-trace#58f019414c8aba735e370ec65a8f71116b4473c9"
+source = "git+https://github.com/5062/moq?branch=moq-trace#88c5e6a5a5316a098cf9f070cfb2c73e6e69dbc1"
 dependencies = [
  "arrayvec",
  "bytes",

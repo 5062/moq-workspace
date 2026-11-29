@@ -43,6 +43,8 @@ relay_args = [
   "--tls-generate", "localhost",
   "--auth-public", "",
 ]
+# The relay reads its qlog directory from a flag rather than `QLOGDIR`.
+relay_qlog_args = ["--server-quic-qlog", "{qlog}"]
 # Run in the relay's checkout on a remote relay host before each run. It builds
 # through the workspace recipe, against the pinned toolkit and forks, and sets
 # NIX_CONFIG so a host whose Nix leaves flakes off still builds.
