@@ -397,10 +397,15 @@ def _ingest_network(connection: duckdb.DuckDBPyConnection, path: pathlib.Path, o
     )
 
 
-def _verify_transport_metrics(connection: duckdb.DuckDBPyConnection, transport_profile: TransportProfile) -> None:
-    """Validate the optional transport phase contract selected for this run."""
+def _verify_transport_metrics(
+    connection: duckdb.DuckDBPyConnection, transport_profile: TransportProfile, trace_events: TraceEvents
+) -> None:
+    """Validate the optional transport phase contract selected for this run.
 
-    if transport_profile == "generic":
+    The contract is about packet phases, so a trace that recorded none has nothing to check.
+    """
+
+    if transport_profile == "generic" or trace_events != "full":
         return
     for phase in _QUINN_PHASES:
         required = f"rx_{phase}"
@@ -555,7 +560,7 @@ def run(
                     relay_pid=analyzed,
                 )
             monitoring_capture.materialize(connection)
-            _verify_transport_metrics(connection, transport_profile)
+            _verify_transport_metrics(connection, transport_profile, trace_events)
             _write_run_metadata(
                 connection,
                 pid=analyzed,

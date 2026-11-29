@@ -205,7 +205,7 @@ perturbs the relay less. Metrics and figures built from the skipped events are
 left out, and so are the checks that packet boundaries sit at the socket calls.
 Run a relay with the default `full` set at the same pin to check those. The
 artifact records its set, and `moq-trace analyze --trace-events` rejects a trace
-holding any event outside it. The `quinn` transport profile needs `full`.
+holding any event outside it. A `quinn` transport profile requires its packet phases only in a `full` trace.
 
 Every run samples the relay process's user/system CPU counters and approximate
 resident memory once per second. `--monitor-peers` also samples the publisher and

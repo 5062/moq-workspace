@@ -204,6 +204,4 @@ class ExperimentConfig(StrictModel):
             raise ValueError("relay_url is required when a peer runs on another host than a local relay")
         if relay is not None and relay.binary is not None:
             raise ValueError("hosts.relay.binary is not used; set relay_bin, which a remote relay resolves on its host")
-        if self.transport_profile == "quinn" and self.trace_events != "full":
-            raise ValueError("the quinn transport profile requires packet phases, which only full trace events record")
         return self

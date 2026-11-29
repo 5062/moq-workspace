@@ -159,13 +159,14 @@ class RunTests(ModelCase):
                     1,
                 )
 
-    def _publish(self, output: pathlib.Path, trace_events: str) -> None:
+    def _publish(self, output: pathlib.Path, trace_events: str, transport_profile: str = "generic") -> None:
         with mock.patch.object(ctf, "batches", self.batches):
             run(
                 pathlib.Path("unused.ctf"),
                 output,
                 workload=Workload(object_size=16, subscribers=1),
                 window=Window(warmup_seconds=0, cooldown_seconds=0),
+                transport_profile=transport_profile,
                 trace_events=trace_events,
             )
 
@@ -188,7 +189,8 @@ class RunTests(ModelCase):
             with self.assertRaisesRegex(TraceError, "without one read_queue phase"):
                 self._publish(pathlib.Path(directory) / "unbounded.duckdb", "full")
             latency = pathlib.Path(directory) / "latency" / "analysis.duckdb"
-            self._publish(latency, "latency")
+            # A Quinn relay's phase contract has nothing to check in a trace without phases.
+            self._publish(latency, "latency", transport_profile="quinn")
             with open_artifact(full, "run") as reference, open_artifact(latency, "run") as artifact:
                 self.assertEqual(reference.metadata.trace_events, "full")
                 self.assertEqual(artifact.metadata.trace_events, "latency")
