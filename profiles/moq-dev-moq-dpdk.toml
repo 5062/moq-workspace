@@ -23,7 +23,9 @@
 # hands them on as ambient capabilities (see the relay host setup below).
 # DPDK frames never cross loopback, so every peer runs on another host.
 # The kernel never sees the relay's traffic, so a packet capture on the relay host
-# records none of it, and the kernel socket's drop counters stay at zero.
+# records none of it, and the kernel socket's drop counters stay at zero. The
+# DPDK socket logs its own drops instead: a "DPDK drops since the port started"
+# warning in relay.log, cumulative and repeated each second they change.
 checkout = "relays/moq-dev-moq"
 # Relay host setup, once, on winterfell01 (its checkout is /localtmp/moq-workspace):
 #   mkdir -m 700 /localtmp/moq-caps && cp /usr/bin/setpriv /localtmp/moq-caps/
