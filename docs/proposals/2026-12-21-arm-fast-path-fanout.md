@@ -238,6 +238,29 @@ Every copy was delivered in both runs.
   run is closer to the untraced one. Grants (Stage 3) remove the
   connection lock from the walk but not the serial walk itself.
 
+**Eight pool threads** (cores 7–14, workspace `d6cac8c`, artifacts
+`stage2-2026-12-21-bf3-fast8{,-notrace}`) still fail on latency:
+
+| | Four threads | Eight threads | Mark |
+| --- | --- | --- | --- |
+| Worker CPU per copy, untraced | 85 µs | 81 µs: 48 workers, 33 pool | ≤ 86 µs, passed |
+| p50 forwarding latency, traced | 4.91 ms | 2.75 ms | |
+| p99 forwarding latency, traced | 9.60 ms | 8.43 ms | ≤ 4.98 ms, failed |
+
+- **The start of each group now sets p99.** Split by the object's position
+  in its 30-object group, the p99 wait before a copy starts is 10.4 ms for
+  object 0, 7.9 ms for object 1 and 6.2 ms for object 2, then 5.2–5.8 ms
+  for the rest. With four threads every position was at about 9.4 ms, so
+  the walk was the limit there. The tokio workers send object 0 from
+  `run_group`, which opens the group's 400 streams. They send 2.6% of the
+  copies, with a 10.6 ms p99 wait. The first three positions are 10% of
+  the copies, which is enough to set the p99.
+- **The steady state is near the walk's cost.** A traced copy still takes
+  the pool 91 µs, and 50 per thread is 4.6 ms for the last copy. Objects 3–29
+  sit just above the mark. Getting under it needs the group start off the
+  critical path (open the next group's streams ahead of its first object,
+  or let the pool send object 0) as well as a cheaper copy.
+
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
 cores against the baseline's 9.95 ms.
