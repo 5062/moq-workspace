@@ -285,6 +285,34 @@ the pool also sends each group's first object. It still fails on latency:
   beside the poller and the tokio workers. The untraced copy costs 35 µs,
   so most of the 91 µs is the trace's per-packet events on the pool.
 
+**End to end, untraced** (workspace `bb0fcfc`, artifacts
+`e2e-2026-12-21-bf3-{baseline,fast8}-notrace`): to see whether the trace
+alone fails the gate, the publisher moved to winterfell01 beside the
+subscribers, so the subscriber's latency histogram (publisher stamp to
+receipt, one clock) is valid. The baseline is `moq-dev-moq-dpdk-bf3` at
+the same pins, where the pool is off and `run_group` sends as before. Every
+copy was delivered in both runs.
+
+| | Baseline | Stage 2, eight threads | Mark |
+| --- | --- | --- | --- |
+| Worker CPU per copy | 123 µs | 86 µs: 49 workers, 37 pool | ≤ 86 µs, at the mark |
+| p50 end to end | 3.74 ms | 3.24 ms | |
+| p99 end to end | 7.41 ms | 7.60 ms | ≤ 3.70 ms, failed |
+| p99.9 end to end | 7.86 ms | 25.4 ms | |
+| Max | 10.7 ms | 37.7 ms | |
+
+- **Without the trace, Stage 2 does not lower p99 at all.** The two p99s are
+  a histogram bucket apart. The untraced walk is about 1.85 ms (50 copies at
+  37 µs), so most of the 7.4 ms both runs share is outside the fan-out: the
+  publisher's leg, the relay's receive path, the DPDK poller, or the
+  subscriber process, which runs all 400 connections on one host. These
+  runs cannot tell which, because the subscriber host is not sampled.
+- **The pool's stalls are real.** p99.9 and the maximum are three times the
+  baseline's, matching the 11–17 ms spikes in the traced run.
+- **The gate fails on both measures.** Before more work on the walk, the
+  shared 7.4 ms needs placing: the same pair of runs at a small fan-out
+  (10 subscribers) gives the floor that the fan-out does not cause.
+
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
 cores against the baseline's 9.95 ms.
