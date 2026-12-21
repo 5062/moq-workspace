@@ -98,14 +98,20 @@ second; all of it is tokio worker time. p99 forwarding latency is the trace's
 
 ### 1. Build-and-seal call in the Quinn fork — 5–7 days
 
-- [ ] Add `Connection::offload_build` to `quinn-proto`: `offload_stream`'s
+- [x] Add `Connection::offload_build` to `quinn-proto`: `offload_stream`'s
   bookkeeping, plus writing each packet (short header, one STREAM frame,
   seal, header protection) into buffers the caller supplies. It runs under the
   connection's lock and uses the connection's own keys, so it needs no key
-  export, no key-phase handling by the caller, and no hold.
-- [ ] Cover it with the fork's offload test: bytes on the wire equal what
+  export, no key-phase handling by the caller, and no hold. It is `79b4e111`
+  on `dpa-first-transmission`: it appends the datagrams to one buffer and
+  returns their ranges, and builds them with `poll_transmit`'s own packet
+  builder and STREAM frame sizing.
+- [x] Cover it with the fork's offload test: bytes on the wire equal what
   `poll_transmit` would send for the same stream data, and a withheld packet is
-  resent.
+  resent. The peer opens and reads the packets, every packet but the last is
+  the path MTU, and a withheld one is resent. The bytes are not compared with
+  `poll_transmit`'s, since two connections never share keys; they share its
+  code instead.
 - [ ] Add an `arm` mode to `experiments/dpa-aes/quic-open` that calls it from
   1–8 threads, and report stack time per copy beside the existing `stack` and
   DPA rows.
