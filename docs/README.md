@@ -18,6 +18,8 @@
 
 - [Cross-implementation MoQ CPU accounting](proposals/2026-10-04-cross-implementation-moq-cpu-accounting.md)
   proposes per-object CPU attribution across relays.
+- [QUIC fan-out offload on BlueField-3](proposals/2026-11-29-quic-fanout-offload-bluefield3.md)
+  proposes moving per-subscriber QUIC transmission to the DPA.
 
 When a proposal ships, update the guide that describes the current behavior.
 Archive the proposal if it contains rationale or evidence worth keeping.
