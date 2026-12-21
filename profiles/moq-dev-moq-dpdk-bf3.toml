@@ -1,7 +1,9 @@
-# The DPDK relay on the BlueField-3's Arm cores (winterfell01ilom), to compare
-# with moq-dev-moq-dpdk on the x86 host behind the same DPU. DPDK opens the
+# The DPDK relay on the Arm cores of winterfell02's BlueField-3 (winterfell02ilom),
+# to compare with moq-dev-moq-dpdk on winterfell01's x86 host. DPDK opens the
 # scalable function on ovsbr1, the bridge joining p0 to the host's port, so peers
-# reach it on the same 10.200.0.0/24 network. Both profiles run 8 tokio workers.
+# reach it on the same 10.200.0.0/24 network. The relay takes over the function's
+# own address, 10.200.0.3, while it runs: DPDK's flows catch the function's
+# traffic ahead of the kernel's. Both profiles run 8 tokio workers.
 # https://github.com/5062/moq/tree/moq-trace
 # Build: `just build-moq-dev-moq-dpdk` in the workspace.
 #
@@ -53,5 +55,5 @@ relay_qlog_args = ["--server-quic-qlog", "{qlog}"]
 relay_build = "cd \"$(git rev-parse --show-superproject-working-tree)\" && NIX_CONFIG='extra-experimental-features = nix-command flakes' nix develop --command just build-moq-dev-moq-dpdk"
 relay_graceful_stop = false
 transport_profile = "quinn"
-relay_env = { QUINN_DPDK_EAL = "-l 15 -a auxiliary:mlx5_core.sf.2 --in-memory", QUINN_DPDK_ADDR = "10.200.0.51", TOKIO_WORKER_THREADS = "8" }
-relay_url = "https://10.200.0.51:{port}"
+relay_env = { QUINN_DPDK_EAL = "-l 15 -a auxiliary:mlx5_core.sf.2 --in-memory", QUINN_DPDK_ADDR = "10.200.0.3", TOKIO_WORKER_THREADS = "8" }
+relay_url = "https://10.200.0.3:{port}"
