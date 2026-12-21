@@ -8,5 +8,6 @@ __pycache__/
 artifacts/
 *.so
 *.egg-info/
-experiments/hosts.toml
+experiments/hosts*.toml
+deps/quinn-dpa-offload/
 .envrc.local
