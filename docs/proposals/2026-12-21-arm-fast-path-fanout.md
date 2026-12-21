@@ -112,9 +112,13 @@ second; all of it is tokio worker time. p99 forwarding latency is the trace's
   the path MTU, and a withheld one is resent. The bytes are not compared with
   `poll_transmit`'s, since two connections never share keys; they share its
   code instead.
-- [ ] Add an `arm` mode to `experiments/dpa-aes/quic-open` that calls it from
+- [x] Add an `arm` mode to `experiments/dpa-aes/quic-open` that calls it from
   1–8 threads, and report stack time per copy beside the existing `stack` and
-  DPA rows.
+  DPA rows. On winterfell02's BlueField-3
+  (`experiments/dpa-aes/quic-build-2026-12-21.txt`), `offload_build` costs
+  1.39–1.44 µs per 1,452-byte packet on a thread, flat from 1 to 8 threads,
+  against 2.06–2.09 µs for `poll_transmit` sending the same 54 packets. The
+  stack's time per copy falls from 150–153 µs to 115–121 µs.
 - [ ] Let `offload_build` stop before sealing and return each packet's span,
   nonce, and key, so a caller can seal on the engine. Header protection keys do
   not change when the packet keys update, so the caller can hold them.
@@ -126,7 +130,11 @@ second; all of it is tokio worker time. p99 forwarding latency is the trace's
   If not, the fast path is no faster than `poll_transmit` and the plan stops.
   Stage 2 uses `engine` mode if, at the depth a 400-subscriber fan-out gives,
   it takes at most half of `arm` mode's Arm CPU per packet and no longer per
-  copy; otherwise `arm` mode.
+  copy; otherwise `arm` mode. **Not decided.** `arm` mode measured 1.39–1.44
+  µs, 0.09–0.14 µs over. The 1.3 µs came from `poll_transmit` at 1.8–1.9 µs a
+  packet, which divided a copy's time by 64 packets where it was most likely
+  54; `poll_transmit` is 2.06–2.09 µs a packet, so `arm` mode is a third
+  cheaper than it, which is what the gate was meant to show.
 
 ### 2. Fan-out loop in the relay — 5–8 days
 

@@ -1,0 +1,53 @@
+BlueField-3 Arm side of winterfell02 (16 Cortex-A78AE, AES and PMULL), card otherwise idle.
+What does Connection::offload_build cost per packet on an Arm core, against poll_transmit?
+docs/proposals/2026-12-21-arm-fast-path-fanout.md, Stage 1, gate: at most 1.3 us a packet.
+
+quic-open/ (release build, workspace f403bdd) against the Quinn fork's dpa-first-transmission
+at 79b4e111. A copy is one 76,288-byte object to one connection. "stack": each server sends it
+with poll_transmit, packets passed to the client in memory. "arm": threads=N threads share the
+connections out; each writes the object on its connections' streams and builds and seals the
+copies with offload_build, then the datagrams go to the clients in memory. Both ways a copy is
+54 packets: path MTU discovery grows the packets to 1,452 bytes in the handshake.
+
+$ quic-open/target/release/quic-open 127.0.0.1 conns=64 stack
+$ quic-open/target/release/quic-open 127.0.0.1 conns=64 arm threads=T
+
+ us per copy, mean over a run's 192 copies,     stack        arm, T threads
+ three runs each                                               1          2          4          8
+ writing the stream                          10.9-11.6    8.7-9.6    9.2-9.7   10.4-11.7  15.0-17.2
+ sending (poll_transmit)                     111.0-112.7  1.6-1.7    1.5-1.8    1.6-1.8    1.8-1.9
+ building and sealing (offload_build)              -      76.0-76.9  75.2-76.6  74.9-76.1  76.4-77.6
+ acknowledgements and timers                 27.6-28.7   29.1-29.9  28.5-30.3  30.5-31.3  31.1-32.7
+ in all                                      149.7-153.1 116.3-117.2 114.8-118.0 117.5-120.9 124.2-128.6
+ building and sealing, us a packet           2.06-2.09   1.41-1.42  1.39-1.42  1.39-1.41  1.41-1.44
+   (stack: poll_transmit's sending / 54)
+ packets/s written and built, all threads          -      481-486k   903-926k   1.51-1.54M 1.91-2.05M
+
+Also: 256 connections on 8 threads, 1.41 us a packet, 3.05 M packets/s. A 16,384-byte object
+(12 packets with offload_build): 1.42 us a packet and 17.0 us a copy, against 26.5 us of
+sending the same object with poll_transmit. drop=100 with 8 connections on 2 threads: the
+withheld datagram's server found it lost and resent it, and the run passed. Every run passed.
+
+Findings
+- offload_build costs 1.39-1.44 us a packet on a thread, flat from 1 to 8 threads and at 256
+  connections. That is a third less than poll_transmit for the same 54 packets, 2.06-2.09 us,
+  and takes the stack's time per copy from 150-153 us to 115-121 us at 1-4 threads.
+- Against the gate of 1.3 us it is 0.09-0.14 us over. The gate's reason, that a fast path above
+  it is no faster than poll_transmit, does not hold: poll_transmit is 2.1 us a packet here.
+  quic-arm-cost-2026-12-15.txt put poll_transmit at 1.8-1.9 us a packet by dividing by 64
+  packets a copy. Its server configuration was this one, so its copies were most likely these
+  54 packets, which makes it 2.1-2.3 us, and the 1.3 us gate was set against the understated
+  figure.
+- The packets are 1,452 bytes, where arm-fanout-2026-12-15.txt's 1.0 us was for 1,274.
+  Sealing grows with the bytes, so at that size offload_build would cost somewhat less; this
+  run did not measure it.
+- Threads scale the packets built a second about linearly to 4 (3.2x) and less at 8 (4.1x).
+  The threads are spawned per object and also write the streams, and with 8 the stream
+  writes slow from 9 to 15-17 us a copy, which is where the shortfall shows.
+
+Not checked: the relay. quic-open drives quinn-proto directly, with ring's AES-GCM where the
+relay has aws-lc, no MoQ layer, no quinn runtime and no DPDK; the datagrams are copied out of
+offload_build's buffer after the timed call, which a DPDK sender would do into its mbufs.
+Times are Instant::now() around calls, summed; no pinning. The same harness on an x86 VM
+without PCLMULQDQ took 3.3-3.4 us a packet, almost all of it ring's software GHASH: timings
+there say nothing about the card.
