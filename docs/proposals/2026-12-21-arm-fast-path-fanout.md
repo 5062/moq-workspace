@@ -126,11 +126,12 @@ second; all of it is tokio worker time. p99 forwarding latency is the trace's
   context, posts the seals of a whole object's fan-out, applies header
   protection as they complete, and sends. Sweep 1–4 threads and seals in
   flight from 1 to 4,096, and report Arm CPU per packet and time per copy.
-- [ ] Gate: building and sealing cost at most 1.3 µs per packet in `arm` mode.
+- [x] Gate: building and sealing cost at most 1.3 µs per packet in `arm` mode.
   If not, the fast path is no faster than `poll_transmit` and the plan stops.
   Stage 2 uses `engine` mode if, at the depth a 400-subscriber fan-out gives,
   it takes at most half of `arm` mode's Arm CPU per packet and no longer per
-  copy; otherwise `arm` mode. **Not decided.** `arm` mode measured 1.39–1.44
+  copy; otherwise `arm` mode. **Passed on 2026-12-21, by decision rather than
+  by the number.** `arm` mode measured 1.39–1.44
   µs, 0.09–0.14 µs over. The 1.3 µs came from `poll_transmit` at 1.8–1.9 µs a
   packet, which divided a copy's time by 64 packets where it was most likely
   54; `poll_transmit` is 2.06–2.09 µs a packet, so `arm` mode is a third
