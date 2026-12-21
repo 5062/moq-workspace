@@ -14,6 +14,10 @@ rcgen = "0.13"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
+# Compiles the engine mode's DOCA shim on the card; see build.rs.
+[build-dependencies]
+cc = "1"
+
 # The fork's tracing facade, as the workspace's .cargo/patches.toml resolves it.
 [patch.crates-io]
 quic-trace = { path = "../../../moq-trace/crates/quic-trace" }

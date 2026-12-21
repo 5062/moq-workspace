@@ -33,6 +33,13 @@
 //! time those calls took per packet on a thread, and how many packets a second all the
 //! threads wrote and built together.
 //!
+//! With `engine` the threads build the packets with `Connection::offload_build_unsealed`
+//! instead, and seal them on the BlueField-3's AES-GCM engine (engine.c, DOCA): each thread
+//! has an engine context of its own, keeps up to `depth=N` seals in flight (at most 256) across its
+//! connections' copies, and header-protects each packet as its seal completes. It reports the
+//! Arm time per packet that takes, without the time spent polling an engine with nothing done,
+//! and each thread's time per copy. Only where DOCA's headers were at build time: on the card.
+//!
 //! With `far=IP:PORT` the subscribers are not all at one address: the copy for connection i,
 //! when i is odd, is to go to IP, port PORT + i, on another machine. Something there has to
 //! send each datagram on to LOCAL_IP:4443 from the port it came to (../reflect.py); the
@@ -49,7 +56,7 @@
 //! on (the Nth of the objects' datagrams over all of them); given here too, it says that one
 //! object of one connection is to lose a packet, and none otherwise.
 //!
-//! Usage: quic-open LOCAL_IP [conns=N] [drop=N] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | SENDER [ARG...])
+//! Usage: quic-open LOCAL_IP [conns=N] [drop=N] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | engine [threads=N] [depth=N] | SENDER [ARG...])
 //!        quic-open LOCAL_IP [conns=N] [drop=N] client SERVER_IP
 //! SENDER gets one more argument, the address the clients know their servers by, and then
 //! three per connection: header-protection key and connection ID in hex, and the address its
@@ -687,6 +694,54 @@ fn read(client: &mut client::Side) -> Option<(String, Vec<u8>, bool)> {
     Some((id.to_string(), bytes, finished))
 }
 
+/// What a building thread did with its connections' copies of an object: time writing the
+/// streams, building the packets, posting their seals, collecting the seals and applying
+/// header protection, and polling an engine that had nothing done (the last three with
+/// `engine` only); its time in all; and the datagrams of each copy
+struct Work {
+    times: [Duration; 5],
+    wall: Duration,
+    copies: Vec<Vec<Vec<u8>>>,
+}
+
+/// arm: writes the object on each connection's stream and builds and seals its copy with
+/// offload_build
+fn build(conns: &mut [Conn], ids: &[server::StreamId], data: &[u8]) -> Work {
+    let begin = Instant::now();
+    let (mut times, mut copies, mut buf) = ([Duration::ZERO; 5], Vec::new(), Vec::with_capacity(1 << 17));
+    for (c, &id) in conns.iter_mut().zip(ids) {
+        let conn = c.server.conn();
+        let start = Instant::now();
+        assert_eq!(conn.send_stream(id).write(data).unwrap(), data.len());
+        conn.send_stream(id).finish().unwrap();
+        times[0] += start.elapsed();
+        buf.clear();
+        let start = Instant::now();
+        let datagrams = conn.offload_build(start, id, &mut buf);
+        times[1] += start.elapsed();
+        copies.push(datagrams.into_iter().map(|d| buf[d].to_vec()).collect());
+    }
+    Work { times, wall: begin.elapsed(), copies }
+}
+
+#[cfg(quic_open_doca)]
+mod engine;
+#[cfg(not(quic_open_doca))]
+mod engine {
+    //! Built without DOCA: main refuses engine mode before it gets here.
+    use super::*;
+
+    pub struct Engine;
+
+    pub fn start(_: &[Conn], _: usize, _: usize) -> Vec<Engine> {
+        unreachable!()
+    }
+
+    pub fn work(_: &mut Engine, _: &mut [Conn], _: &[server::StreamId], _: &[u8]) -> Work {
+        unreachable!()
+    }
+}
+
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let mut option = |name: &str| {
@@ -698,6 +753,7 @@ fn main() {
     let far: Option<SocketAddr> = option("far=").map(|text| text.parse().expect("far=IP:PORT"));
     let reorder = option("reorder").is_some();
     let threads = number(option("threads="));
+    let depth = number(option("depth="));
     if let Some(bytes) = number(option("bytes=")) {
         assert!((1..=MOST * FRAME_DATA).contains(&bytes), "bytes= is 1 to {}", MOST * FRAME_DATA);
         BYTES.store(bytes, Ordering::Relaxed);
@@ -705,7 +761,7 @@ fn main() {
     let remote = args.get(1).is_some_and(|a| a == "remote") && (args.remove(1), true).1;
     if args.len() < 2 || n == 0 {
         eprintln!(
-            "usage: quic-open LOCAL_IP [conns=N] [drop=N] [bytes=N] [reorder] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | SENDER [ARG...])\n\
+            "usage: quic-open LOCAL_IP [conns=N] [drop=N] [bytes=N] [reorder] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | engine [threads=N] [depth=N] | SENDER [ARG...])\n\
              \x20      quic-open LOCAL_IP [conns=N] [drop=N] [bytes=N] client SERVER_IP"
         );
         exit(2);
@@ -715,10 +771,14 @@ fn main() {
         let server_ip: IpAddr = args.get(2).and_then(|ip| ip.parse().ok()).expect("SERVER_IP");
         clients(local_ip, SocketAddr::new(server_ip, 4443), n, drop);
     }
-    let (soft, stack, arm) = (args[1] == "soft", args[1] == "stack", args[1] == "arm");
-    // arm: threads that build the copies, each for its share of the connections
+    let (soft, stack, engine) = (args[1] == "soft", args[1] == "stack", args[1] == "engine");
+    // arm and engine: threads that build the copies, each for its share of the connections
+    let arm = args[1] == "arm" || engine;
     let threads = threads.unwrap_or(1);
-    assert!(threads >= 1 && (arm || threads == 1), "threads=N, 1 or more, goes with arm");
+    assert!(threads >= 1 && (arm || threads == 1), "threads=N, 1 or more, goes with arm or engine");
+    let depth = depth.unwrap_or(64);
+    assert!((1..=256).contains(&depth) && (engine || depth == 64), "depth=N, 1 to 256 (see engine.c), goes with engine");
+    assert!(!engine || cfg!(quic_open_doca), "engine needs DOCA's headers where it was built: build it on the card");
     let local = SocketAddr::new(local_ip, 4443);
     // What the clients know their servers by. In this process it only has to differ from
     // their own address, which is where the sender's frames arrive.
@@ -790,6 +850,11 @@ fn main() {
     let (mut writing, mut reserving) = (Duration::ZERO, Duration::ZERO);
     // arm: packets built, and the time from the threads' start to the last one's end
     let (mut built, mut building) = (0, Duration::ZERO);
+    // arm: what the threads spent, summed over them (see Work), and their time in all
+    let (mut spent, mut walls) = ([Duration::ZERO; 5], Duration::ZERO);
+    // engine: a context per thread, kept for the run, its keys made before the first object
+    let share = n.div_ceil(threads);
+    let mut engines = if engine { engine::start(&conns, share, depth) } else { Vec::new() };
     conns.iter_mut().for_each(|c| c.server.busy = Default::default());
     for object in 0..OBJECTS {
         if let (1, Some(client)) = (object, &mut conns[n - 1].client) {
@@ -850,48 +915,43 @@ fn main() {
         // The packets each connection's client is to get of the object
         let mut want = vec![packets(); n];
         if arm {
-            let share = n.div_ceil(threads);
             let ids: Vec<_> = streams.iter().map(|s| s.0).collect();
             let start = Instant::now();
             let data = &data;
-            let work = move |conns: &mut [Conn], ids: &[server::StreamId]| {
-                let (mut times, mut copies, mut buf) = ([Duration::ZERO; 2], Vec::new(), Vec::with_capacity(1 << 17));
-                for (c, &id) in conns.iter_mut().zip(ids) {
-                    let conn = c.server.conn();
-                    let start = Instant::now();
-                    assert_eq!(conn.send_stream(id).write(data).unwrap(), data.len());
-                    conn.send_stream(id).finish().unwrap();
-                    times[0] += start.elapsed();
-                    buf.clear();
-                    let start = Instant::now();
-                    let datagrams = conn.offload_build(start, id, &mut buf);
-                    times[1] += start.elapsed();
-                    copies.push(datagrams.into_iter().map(|d| buf[d].to_vec()).collect::<Vec<_>>());
-                }
-                (times, copies)
-            };
-            let copies: Vec<([Duration; 2], Vec<Vec<Vec<u8>>>)> = thread::scope(|scope| {
+            let works: Vec<Work> = thread::scope(|scope| {
+                let mut engines = engines.iter_mut();
                 let workers: Vec<_> = conns
                     .chunks_mut(share)
                     .zip(ids.chunks(share))
-                    .map(|(conns, ids)| scope.spawn(move || work(conns, ids)))
+                    .map(|(conns, ids)| {
+                        let engine = engines.next();
+                        scope.spawn(move || match engine {
+                            Some(engine) => engine::work(engine, conns, ids, data),
+                            None => build(conns, ids, data),
+                        })
+                    })
                     .collect();
                 workers.into_iter().map(|w| w.join().expect("a building thread")).collect()
             });
             building += start.elapsed();
-            for (i, copy) in copies.iter().flat_map(|(_, copies)| copies).enumerate() {
+            for (i, copy) in works.iter().flat_map(|w| &w.copies).enumerate() {
                 want[i] = copy.len();
                 streams[i].3 = format!(", {} packets built", copy.len());
                 sealed.extend(copy.iter().cloned());
             }
-            writing += copies.iter().map(|(times, _)| times[0]).sum::<Duration>();
-            reserving += copies.iter().map(|(times, _)| times[1]).sum::<Duration>();
+            for w in &works {
+                spent.iter_mut().zip(w.times).for_each(|(sum, time)| *sum += time);
+                walls += w.wall;
+            }
+            writing += works.iter().map(|w| w.times[0]).sum::<Duration>();
+            reserving += works.iter().map(|w| w.times[1] + w.times[2] + w.times[3]).sum::<Duration>();
             built += want.iter().sum::<usize>();
         }
         println!(
             "object {object}: each of {n} servers {}",
             match (stack, arm) {
                 (true, _) => "is to send it itself".into(),
+                (_, true) if engine => format!("built it itself and sealed it on the engine, on {threads} threads, {depth} seals in flight on each"),
                 (_, true) => format!("built and sealed it itself, on {threads} threads"),
                 _ => format!("recorded {} packets as sent without building them", packets()),
             }
@@ -1077,10 +1137,26 @@ fn main() {
         all / copies,
         all / copies / per_copy as u32,
     );
-    if arm {
+    if arm && !engine {
         println!(
-            "offload_build on {threads} threads: {:.2?} a packet on a thread; writing and building, {:.0} packets/s from all of them together",
+            "offload_build on {threads} threads: {:.2?} a packet on a thread; writing and building, {:.0} packets/s from all of them together; {:.1?} a copy on a thread",
             reserving / built as u32,
+            built as f64 / building.as_secs_f64(),
+            walls / copies,
+        );
+    }
+    if engine {
+        let packets = built as u32;
+        println!(
+            "engine on {threads} threads, {depth} seals in flight on each: Arm time {:.2?} a packet (building {:.2?}, posting the seal {:.2?}, \
+             collecting it and header protection {:.2?}), and {:.2?} a packet polling while nothing was done; {:.1?} a copy on a thread; \
+             writing, building and sealing, {:.0} packets/s from all of them together",
+            (spent[1] + spent[2] + spent[3]) / packets,
+            spent[1] / packets,
+            spent[2] / packets,
+            spent[3] / packets,
+            spent[4] / packets,
+            walls / copies,
             built as f64 / building.as_secs_f64(),
         );
     }

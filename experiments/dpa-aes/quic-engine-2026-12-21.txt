@@ -1,0 +1,67 @@
+BlueField-3 Arm side of winterfell02 (16 Cortex-A78AE), card otherwise idle, DOCA 3.4.0112.
+Does sealing on the AES-GCM engine take half of the Arm time per packet that offload_build does?
+docs/proposals/2026-12-21-arm-fast-path-fanout.md, Stage 1, engine mode and the Stage 2 choice.
+
+quic-open/ (release build) against the Quinn fork's dpa-first-transmission at e1c94cad, built
+on the card so build.rs compiles engine.c. "arm" is as in quic-build-2026-12-21.txt. "engine":
+threads=T threads share the 64 connections out; each has its own DOCA AES-GCM context and a
+buffer registered with it, writes the object on its connections' streams, builds each copy with
+offload_build_unsealed into that buffer, and posts each packet's seal in place, keeping up to
+depth=D in flight across its whole share; as seals complete it applies header protection with
+ring. Engine keys are made before the first object and are not timed. A copy is 54 packets
+of 1,452 bytes.
+
+$ quic-open/target/release/quic-open 127.0.0.1 conns=64 engine threads=T depth=D
+$ quic-open/target/release/quic-open 127.0.0.1 conns=64 arm threads=T
+
+ Arm us a packet on a thread (building + posting + collecting and header protection),
+ two runs each; arm is offload_build
+   T    depth 1      4          16         64         256        arm
+   1    1.50       1.36       1.21-1.24  1.17-1.23  1.15-1.18  1.42
+   2    1.50       1.40-1.43  1.30-1.33  1.24-1.27  1.22       1.40
+   4    1.61-1.64  1.52-1.54  1.29-1.40  1.33-1.36  1.24-1.30  1.40-1.43
+
+ At depth 256 the parts are: building (offload_build_unsealed) 0.72-0.78, posting a seal
+ 0.31-0.39, collecting it and header protection 0.12-0.13. At depth 1 a thread also polls
+ an engine with nothing done for 0.67-0.70 a packet, not counted above; from depth 4 on,
+ 0.00-0.004.
+
+ us a copy on a thread (its time from start to its last seal collected, over its copies)
+   T    depth 1      4          16         64         256        arm
+   1    192-200    106        98-105     94-102     88-98      108-110
+   2    192-194    108-110    102-106    96-101     94-97      106-107
+   4    198-199    119-122    100-105    108-113    97-103     110-111
+
+ packets/s written, built and sealed, all threads together, at depth 256: 0.47-0.51 M on 1
+ thread, 0.85-0.87 M on 2, 1.32-1.39 M on 4; arm 0.47-0.48 M, 0.92 M, 1.52-1.53 M.
+
+Also: a 16,384-byte object (12 packets) on 1 thread at depth 256, 1.18 us a packet and 24.0
+us a copy, against arm's 1.38 us and 22.3 us. drop=100 with 8 connections on 2 threads at
+depth 256: the withheld datagram's server found it lost and resent it, and the run passed.
+Every run above passed: the clients, unmodified quinn-proto, opened every packet.
+
+Depth is capped at 256. A context takes any number of tasks up to the 65,536 that
+doca_aes_gcm_cap_get_max_num_tasks reports, but with more than 512 seals in flight it reports
+some done, with success, that are corrupt: at 513, 640, 768, 1,023, 1,024 and 4,096 every run
+had connections whose whole copy failed to open, about 430 packets in a row. At 512, 2 runs of
+23 did; at 256, none of 34. engine.c refuses more than 256. More in flight on a thread would
+need several contexts, each with its own copy of every key, and the table shows no gain past
+16 to buy with them.
+
+Findings
+- The engine takes 0.82-0.91 of offload_build's Arm time per packet at depth 256: 1.15-1.30
+  us against 1.40-1.43. The Stage 2 rule asks for half or less. Building the packets without
+  sealing them is already 0.72-0.78 us, more than half of offload_build, so no depth can meet
+  it: the engine removes ring's 0.6-0.7 us of sealing but adds 0.43-0.52 us of posting,
+  collecting and header protection.
+- Per copy it is no slower from depth 16 on: 88-105 us against 106-111 us.
+- Arm time a packet rises with threads, 1.15-1.18 us on 1 to 1.24-1.30 us on 4, and the
+  posting share most (0.31 to 0.35-0.39): the threads' contexts share one device.
+- Depth 1 is a synchronous round trip: 192-200 us a copy, 3.5 us a packet of waiting.
+  Depth 4 recovers most of it and depth 16 all of it.
+
+Decision, by the proposal's rule: Stage 2 uses arm mode.
+
+Not checked: whether a batched submit (one doorbell for many tasks) or DOCA's buffer lists
+would cut the 0.31-0.39 us of posting; the relay, as in quic-build-2026-12-21.txt; packets
+of other sizes. Times are Instant::now() around calls, summed; no pinning.

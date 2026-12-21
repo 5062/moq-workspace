@@ -226,6 +226,7 @@ name = "quic-open"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "cc",
  "quinn-proto 0.11.19",
  "quinn-proto 0.11.19 (registry+https://github.com/rust-lang/crates.io-index)",
  "rcgen",
