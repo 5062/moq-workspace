@@ -189,7 +189,7 @@ number.
   payload write phases, and Quinn's `write_chunks_now` records its packets
   as the driver's sends do. The contract is unchanged.
 - [x] Add `profiles/moq-dev-moq-dpdk-bf3-fast.toml` with the number of fast
-  cores as a launch setting. `MOQ_FANOUT_CORES` lists them, 11–14 by
+  cores as a launch setting. `MOQ_FANOUT_CORES` lists them, 7–14 by
   default.
 - [x] Run `just rs loom` and `just test` in moq-dev, then `check-all` for the
   pins. All pass. The new code has unit tests and a `run_group` test through
