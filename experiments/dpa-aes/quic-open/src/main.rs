@@ -26,6 +26,13 @@
 //! That is the comparison for the last line of output, the Arm time the servers' stacks took
 //! per copy.
 //!
+//! With `arm` each server builds and seals its object's first transmission itself with
+//! `Connection::offload_build` (one STREAM frame a packet, no ACK frames), on `threads=N`
+//! threads that share the connections out between them and write the object on their
+//! connections' streams first, and the datagrams go to the clients in memory. It reports the
+//! time those calls took per packet on a thread, and how many packets a second all the
+//! threads wrote and built together.
+//!
 //! With `far=IP:PORT` the subscribers are not all at one address: the copy for connection i,
 //! when i is odd, is to go to IP, port PORT + i, on another machine. Something there has to
 //! send each datagram on to LOCAL_IP:4443 from the port it came to (../reflect.py); the
@@ -42,7 +49,7 @@
 //! on (the Nth of the objects' datagrams over all of them); given here too, it says that one
 //! object of one connection is to lose a packet, and none otherwise.
 //!
-//! Usage: quic-open LOCAL_IP [conns=N] [drop=N] [far=IP:PORT] [remote] (soft | stack | SENDER [ARG...])
+//! Usage: quic-open LOCAL_IP [conns=N] [drop=N] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | SENDER [ARG...])
 //!        quic-open LOCAL_IP [conns=N] [drop=N] client SERVER_IP
 //! SENDER gets one more argument, the address the clients know their servers by, and then
 //! three per connection: header-protection key and connection ID in hex, and the address its
@@ -690,6 +697,7 @@ fn main() {
     let (n, drop) = (number(option("conns=")).unwrap_or(4), number(option("drop=")));
     let far: Option<SocketAddr> = option("far=").map(|text| text.parse().expect("far=IP:PORT"));
     let reorder = option("reorder").is_some();
+    let threads = number(option("threads="));
     if let Some(bytes) = number(option("bytes=")) {
         assert!((1..=MOST * FRAME_DATA).contains(&bytes), "bytes= is 1 to {}", MOST * FRAME_DATA);
         BYTES.store(bytes, Ordering::Relaxed);
@@ -697,7 +705,7 @@ fn main() {
     let remote = args.get(1).is_some_and(|a| a == "remote") && (args.remove(1), true).1;
     if args.len() < 2 || n == 0 {
         eprintln!(
-            "usage: quic-open LOCAL_IP [conns=N] [drop=N] [bytes=N] [reorder] [far=IP:PORT] [remote] (soft | stack | SENDER [ARG...])\n\
+            "usage: quic-open LOCAL_IP [conns=N] [drop=N] [bytes=N] [reorder] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | SENDER [ARG...])\n\
              \x20      quic-open LOCAL_IP [conns=N] [drop=N] [bytes=N] client SERVER_IP"
         );
         exit(2);
@@ -707,16 +715,19 @@ fn main() {
         let server_ip: IpAddr = args.get(2).and_then(|ip| ip.parse().ok()).expect("SERVER_IP");
         clients(local_ip, SocketAddr::new(server_ip, 4443), n, drop);
     }
-    let (soft, stack) = (args[1] == "soft", args[1] == "stack");
+    let (soft, stack, arm) = (args[1] == "soft", args[1] == "stack", args[1] == "arm");
+    // arm: threads that build the copies, each for its share of the connections
+    let threads = threads.unwrap_or(1);
+    assert!(threads >= 1 && (arm || threads == 1), "threads=N, 1 or more, goes with arm");
     let local = SocketAddr::new(local_ip, 4443);
     // What the clients know their servers by. In this process it only has to differ from
     // their own address, which is where the sender's frames arrive.
     let server_addr: SocketAddr = if remote { local } else { "10.200.0.51:4443".parse().unwrap() };
-    assert!(!(remote && (stack || far.is_some())), "remote goes with soft or a SENDER, and without far=");
-    assert!(far.is_none() || !(soft || stack), "far= is for a SENDER");
-    assert!(!reorder || (!remote && !stack && drop.is_none()), "reorder is for clients here, an outside sender, and no drop=");
+    assert!(!(remote && (stack || arm || far.is_some())), "remote goes with soft or a SENDER, and without far=");
+    assert!(far.is_none() || !(soft || stack || arm), "far= is for a SENDER");
+    assert!(!reorder || (!remote && !stack && !arm && drop.is_none()), "reorder is for clients here, an outside sender, and no drop=");
     assert!(!reorder || packets() > 20, "reorder needs an object of more than 20 packets");
-    let wire = (remote || !(soft || stack)).then(|| wire(local));
+    let wire = (remote || !(soft || stack || arm)).then(|| wire(local));
     let remote_wire = wire.as_ref().filter(|_| remote);
 
     let mut conns: Vec<Conn> = match remote_wire {
@@ -752,7 +763,7 @@ fn main() {
     settle(&mut conns);
 
     // SENDER takes seconds to set up and says when it can send; then it stays up.
-    let mut sender = (!soft && !stack).then(|| {
+    let mut sender = (!soft && !stack && !arm).then(|| {
         let mut child = Command::new(&args[1])
             .args(&args[2..])
             .arg(server_addr.to_string())
@@ -774,9 +785,11 @@ fn main() {
 
     let data = object();
     let (mut arrived, mut ok, mut losses) = (0, true, 0);
-    // Arm time the servers' stacks take for the objects: writing, reserving, and from here on
-    // sending and receiving.
+    // Arm time the servers' stacks take for the objects: writing, reserving (or with arm,
+    // building and sealing), and from here on sending and receiving.
     let (mut writing, mut reserving) = (Duration::ZERO, Duration::ZERO);
+    // arm: packets built, and the time from the threads' start to the last one's end
+    let (mut built, mut building) = (0, Duration::ZERO);
     conns.iter_mut().for_each(|c| c.server.busy = Default::default());
     for object in 0..OBJECTS {
         if let (1, Some(client)) = (object, &mut conns[n - 1].client) {
@@ -789,12 +802,15 @@ fn main() {
         for (i, c) in conns.iter_mut().enumerate() {
             let start = Instant::now();
             let stream = c.server.conn().streams().open(server::Dir::Uni).expect("a stream");
-            assert_eq!(c.server.conn().send_stream(stream).write(&data).unwrap(), data.len());
-            c.server.conn().send_stream(stream).finish().unwrap();
+            // arm: the thread that builds the copy writes it, as a relay's worker would
+            if !arm {
+                assert_eq!(c.server.conn().send_stream(stream).write(&data).unwrap(), data.len());
+                c.server.conn().send_stream(stream).finish().unwrap();
+            }
             writing += start.elapsed();
             let id = server::VarInt::from(stream).into_inner() as u8;
             let before = c.server.conn().stats();
-            if stack {
+            if stack || arm {
                 streams.push((stream, id, before, String::new()));
                 continue;
             }
@@ -831,9 +847,54 @@ fn main() {
             );
             streams.push((stream, id, before, packets));
         }
+        // The packets each connection's client is to get of the object
+        let mut want = vec![packets(); n];
+        if arm {
+            let share = n.div_ceil(threads);
+            let ids: Vec<_> = streams.iter().map(|s| s.0).collect();
+            let start = Instant::now();
+            let data = &data;
+            let work = move |conns: &mut [Conn], ids: &[server::StreamId]| {
+                let (mut times, mut copies, mut buf) = ([Duration::ZERO; 2], Vec::new(), Vec::with_capacity(1 << 17));
+                for (c, &id) in conns.iter_mut().zip(ids) {
+                    let conn = c.server.conn();
+                    let start = Instant::now();
+                    assert_eq!(conn.send_stream(id).write(data).unwrap(), data.len());
+                    conn.send_stream(id).finish().unwrap();
+                    times[0] += start.elapsed();
+                    buf.clear();
+                    let start = Instant::now();
+                    let datagrams = conn.offload_build(start, id, &mut buf);
+                    times[1] += start.elapsed();
+                    copies.push(datagrams.into_iter().map(|d| buf[d].to_vec()).collect::<Vec<_>>());
+                }
+                (times, copies)
+            };
+            let copies: Vec<([Duration; 2], Vec<Vec<Vec<u8>>>)> = thread::scope(|scope| {
+                let workers: Vec<_> = conns
+                    .chunks_mut(share)
+                    .zip(ids.chunks(share))
+                    .map(|(conns, ids)| scope.spawn(move || work(conns, ids)))
+                    .collect();
+                workers.into_iter().map(|w| w.join().expect("a building thread")).collect()
+            });
+            building += start.elapsed();
+            for (i, copy) in copies.iter().flat_map(|(_, copies)| copies).enumerate() {
+                want[i] = copy.len();
+                streams[i].3 = format!(", {} packets built", copy.len());
+                sealed.extend(copy.iter().cloned());
+            }
+            writing += copies.iter().map(|(times, _)| times[0]).sum::<Duration>();
+            reserving += copies.iter().map(|(times, _)| times[1]).sum::<Duration>();
+            built += want.iter().sum::<usize>();
+        }
         println!(
             "object {object}: each of {n} servers {}",
-            if stack { "is to send it itself".into() } else { format!("recorded {} packets as sent without building them", packets()) }
+            match (stack, arm) {
+                (true, _) => "is to send it itself".into(),
+                (_, true) => format!("built and sealed it itself, on {threads} threads"),
+                _ => format!("recorded {} packets as sent without building them", packets()),
+            }
         );
 
         // A datagram goes to the client whose connection ID it bears; a client that has all
@@ -844,9 +905,12 @@ fn main() {
             let Some(i) = conns.iter().position(|c| datagram.get(1..1 + CID_LEN) == Some(&c.cid[..])) else { return };
             (arrived, got[i]) = (arrived + 1, got[i] + 1);
             let c = &mut conns[i];
-            let number = packet_number(&c.hp, datagram);
-            disordered += (number < before[i]) as usize;
-            before[i] = number;
+            // Only the outside sender's packet numbers are 4 bytes at a fixed place
+            if !arm {
+                let number = packet_number(&c.hp, datagram);
+                disordered += (number < before[i]) as usize;
+                before[i] = number;
+            }
             if drop == Some(arrived) {
                 return withheld = Some(i);
             }
@@ -862,7 +926,7 @@ fn main() {
                 exchange(client, &mut c.server);
                 late[i].drain(..).for_each(|d| client.receive(server_addr, &d));
             }
-            if got[i] == packets() {
+            if got[i] == want[i] {
                 exchange(client, &mut c.server);
             }
         };
@@ -891,7 +955,7 @@ fn main() {
         // clients count such datagrams, and the ones of an object that come out of order.
         // The sender's last line of an object is its summary.
         let mut out = None;
-        if !told {
+        if !told && !arm {
             // Sealed here, or the sender has died: nothing holds the packets any more
             let start = Instant::now();
             conns.iter_mut().for_each(|c| c.server.conn().offload_sent(start));
@@ -956,11 +1020,11 @@ fn main() {
             let read = c.client.as_mut().map(|client| read(client).unwrap_or(("no stream".into(), Vec::new(), false)));
             let stats = c.server.conn().stats();
             let lost_packets = stats.path.lost_packets - before.path.lost_packets;
-            let frames = stats.frame_tx.stream - before.frame_tx.stream - if stack { 0 } else { self::packets() as u64 };
+            let frames = stats.frame_tx.stream - before.frame_tx.stream - if stack { 0 } else { want[i] as u64 };
             let state = lost[i].clone().unwrap_or_else(|| if acked[i] { "all acknowledged" } else { "still waiting" }.into());
             // One line a connection says little at a hundred connections: then only the odd ones
             // Whether the application got it is for a client elsewhere to say
-            let whole = |(_, bytes, finished): &(String, Vec<u8>, bool)| *finished && *bytes == data && (stack || got[i] == self::packets());
+            let whole = |(_, bytes, finished): &(String, Vec<u8>, bool)| *finished && *bytes == data && (stack || got[i] == want[i]);
             let fine = acked[i] && read.as_ref().map_or(true, whole);
             ok &= fine && (stack || remote || (withheld == Some(i)) == (lost_packets > 0));
             losses += (lost_packets > 0) as usize;
@@ -999,18 +1063,27 @@ fn main() {
     let copies = (n * OBJECTS) as u32;
     let [sending, receiving] = conns.iter().fold([Duration::ZERO; 2], |sum, c| [sum[0] + c.server.busy[0], sum[1] + c.server.busy[1]]);
     let all = writing + reserving + sending + receiving;
+    // arm: the packets offload_build made of a copy, which its MTU and header sizes decide
+    let per_copy = if arm { built.div_ceil(copies as usize) } else { packets() };
     println!(
-        "Arm time in the servers' stacks for a copy of {} packets, {} bytes, mean of {copies}: writing the stream {:.1?}, \
-         reserving its packets {:.1?}, sending {:.1?}, acknowledgements and timers {:.1?}; {:.1?} in all, {:.2?} a packet",
-        packets(),
+        "Arm time in the servers' stacks for a copy of {per_copy} packets, {} bytes, mean of {copies}: writing the stream {:.1?}, \
+         {} {:.1?}, sending {:.1?}, acknowledgements and timers {:.1?}; {:.1?} in all, {:.2?} a packet",
         bytes(),
         writing / copies,
+        if arm { "building and sealing its packets" } else { "reserving its packets" },
         reserving / copies,
         sending / copies,
         receiving / copies,
         all / copies,
-        all / copies / packets() as u32,
+        all / copies / per_copy as u32,
     );
+    if arm {
+        println!(
+            "offload_build on {threads} threads: {:.2?} a packet on a thread; writing and building, {:.0} packets/s from all of them together",
+            reserving / built as u32,
+            built as f64 / building.as_secs_f64(),
+        );
+    }
     let sent = sender.map_or(true, |(stdin, output, mut child)| {
         std::mem::drop(stdin); // the sender stops when its input ends
         output.iter().for_each(|line| println!("{line}"));
