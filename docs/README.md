@@ -20,6 +20,8 @@
   proposes per-object CPU attribution across relays.
 - [QUIC fan-out offload on BlueField-3](proposals/2026-11-29-quic-fanout-offload-bluefield3.md)
   proposes moving per-subscriber QUIC transmission to the DPA.
+- [Cutting moq-dev relay CPU per copy in software](proposals/2026-12-10-moq-dev-relay-per-copy-cpu.md)
+  proposes fixing the checksum, wakeup, and write overheads a BF3 profile found.
 
 When a proposal ships, update the guide that describes the current behavior.
 Archive the proposal if it contains rationale or evidence worth keeping.
