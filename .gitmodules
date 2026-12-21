@@ -9,11 +9,11 @@
 [submodule "deps/quinn"]
 	path = deps/quinn
 	url = https://github.com/5062/quinn.git
-	branch = moq-trace/quinn-0.11
+	branch = dpa-first-transmission
 [submodule "deps/web-transport"]
 	path = deps/web-transport
 	url = https://github.com/5062/web-transport.git
-	branch = moq-trace/web-transport-quinn-0.12
+	branch = moq-trace/arm-fast-path
 [submodule "relays/cloudflare-moq-rs"]
 	path = relays/cloudflare-moq-rs
 	url = https://github.com/5062/moq-rs.git
@@ -30,4 +30,4 @@
 [submodule "relays/moq-dev-moq"]
 	path = relays/moq-dev-moq
 	url = https://github.com/5062/moq.git
-	branch = moq-trace
+	branch = arm-fast-path

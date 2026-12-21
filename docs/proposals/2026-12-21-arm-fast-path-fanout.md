@@ -155,25 +155,47 @@ second; all of it is tokio worker time. p99 forwarding latency is the trace's
 This is the largest and riskiest stage, and the first that yields a relay
 number.
 
-- [ ] `quinn` and `deps/web-transport`: expose one call on a send stream that
+- [x] `quinn` and `deps/web-transport`: expose one call on a send stream that
   writes a payload, runs `offload_build` into DPDK buffers, and sends them on
-  the calling thread's transmit queue.
-- [ ] moq-dev: a pool of pinned threads outside Tokio, and per track a table of
+  the calling thread's transmit queue. `SendStream::write_chunks_now` on
+  `dpa-first-transmission` (`c1a6faf4`) writes what flow control takes, builds
+  the stream's packets with `offload_build`, and sends them through the
+  socket's `try_send` on the calling thread, waking the driver only if data is
+  left or a timer moved earlier. `QUINN_DPDK_TX_QUEUES` sets the DPDK socket's
+  queue count. web-transport's trait gains the same call (`3d902b9` on
+  `moq-trace/arm-fast-path`), returning `None` where a transport can't.
+- [x] moq-dev: a pool of pinned threads outside Tokio, and per track a table of
   subscribers at the live edge whose group stream is open. When a frame
   completes, each thread walks its share of the table and makes that one call
   per subscriber. In `engine` mode a thread posts the seals of its whole
   share first, then protects and sends each packet as its seal completes.
-- [ ] One owner per subscriber. `Publisher::run_group` parks while its
+  The table is per group rather than per track, since a parked stream is a
+  group's stream (`rs/moq-net/src/fanout.rs` on moq-dev's `arm-fast-path`).
+  A stream's share is its connection ID modulo the pool size. The pool is
+  store-and-forward: it writes a frame once it is complete, where `run_group`
+  forwards chunks as they arrive. It is built only with moq-net's `trace`
+  feature, which already requires the workspace's forks.
+- [x] One owner per subscriber. `Publisher::run_group` parks while its
   subscriber is in the table and takes it back when a write comes up short,
   the subscriber falls behind, or the stream closes. Group opening, catch-up,
-  and cancellation stay in `run_group`.
-- [ ] Keep the copies visible to tracing. Fast-path copies must emit the same
+  and cancellation stay in `run_group`. It parks only at the live edge of an
+  open-ended slice. After a short write it sends the rest itself and keeps
+  the stream for the rest of the group. A cancelled `run_group` drops its
+  hand-back slot, and the pool then drops the stream, which resets it.
+- [x] Keep the copies visible to tracing. Fast-path copies must emit the same
   object and packet events, or the workspace cannot compute forwarding
   latency. Reuse the existing events; change the contract only if that fails.
-- [ ] Add `profiles/moq-dev-moq-dpdk-bf3-fast.toml` with the number of fast
-  cores as a launch setting.
-- [ ] Run `just rs loom` and `just test` in moq-dev, then `check-all` for the
-  pins.
+  A pool copy records the same delivery wait, clone, header encode, and
+  payload write phases, and Quinn's `write_chunks_now` records its packets
+  as the driver's sends do. The contract is unchanged.
+- [x] Add `profiles/moq-dev-moq-dpdk-bf3-fast.toml` with the number of fast
+  cores as a launch setting. `MOQ_FANOUT_CORES` lists them, 11–14 by
+  default.
+- [x] Run `just rs loom` and `just test` in moq-dev, then `check-all` for the
+  pins. All pass. The new code has unit tests and a `run_group` test through
+  the pool, not a loom model. `drop_unfinished_warns` fails about 3 runs in 40
+  under `cargo test` at moq-dev's base `a1e0ca32` as well, where tests share a
+  process.
 - [ ] Gate at 400 subscribers: p99 forwarding latency at most half the
   baseline, and worker CPU per copy at most 70% of it. Record the result
   either way.
