@@ -261,6 +261,30 @@ Every copy was delivered in both runs.
   critical path (open the next group's streams ahead of its first object,
   or let the pool send object 0) as well as a cheaper copy.
 
+**Group starts on the pool** (moq-dev `98bec370`, workspace `3158985`,
+artifacts `stage2-2026-12-21-bf3-fast8-start{,-notrace}`): a stream may park
+up to two completed frames behind, and parking behind wakes its thread, so
+the pool also sends each group's first object. It still fails on latency:
+
+| | Eight threads | Starts on the pool | Mark |
+| --- | --- | --- | --- |
+| Worker CPU per copy, untraced | 81 µs | 82 µs: 47 workers, 35 pool | ≤ 86 µs, passed |
+| p50 forwarding latency, traced | 2.75 ms | 2.71 ms | |
+| p99 forwarding latency, traced | 8.43 ms | 6.30 ms | ≤ 4.98 ms, failed |
+
+- **Every copy now leaves from the pool**, object 0 included. Object 0's p99
+  `full_span` fell from 10.4 to 7.8 ms; what is left of it is opening the
+  stream on the tokio workers, which still comes before the park.
+- **Most positions sit at 5.1–5.6 ms**, which is the walk: a thread starts
+  about 0.15 ms after the frame completes and takes 4.8 ms over its 50
+  copies at 91–95 µs each, traced. A few positions in the group (23, 24, 26,
+  27) reach 11–17 ms, an occasional stall that this run cannot place.
+- **Stage 2 as built does not reach half the baseline's p99.** Its floor is
+  the walk's traced cost. The p99 would fall below the mark with copies
+  under about 85 µs traced, or more threads than the eight cores left
+  beside the poller and the tokio workers. The untraced copy costs 35 µs,
+  so most of the 91 µs is the trace's per-packet events on the pool.
+
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
 cores against the baseline's 9.95 ms.
