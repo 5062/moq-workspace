@@ -307,8 +307,9 @@ copy was delivered in both runs.
   publisher's leg, the relay's receive path, the DPDK poller, or the
   subscriber process, which runs all 400 connections on one host. These
   runs cannot tell which, because the subscriber host is not sampled.
-- **The pool's stalls are real.** p99.9 and the maximum are three times the
-  baseline's, matching the 11–17 ms spikes in the traced run.
+- **The pool's tail varies between runs.** p99.9 and the maximum here are
+  three times the baseline's, like the 11–17 ms spikes in the traced run,
+  but a repeat (below) reached only 8.3 ms and 12.6 ms.
 - **The gate fails on both measures.** Before more work on the walk, the
   shared 7.4 ms needs placing: the same pair of runs at a small fan-out
   (10 subscribers) gives the floor that the fan-out does not cause.
@@ -333,6 +334,33 @@ copy was delivered in both runs.
   12,000 objects a second. The next measurement is CPU on the subscriber
   host, or the 400 subscribers split across processes, to tell the two
   apart.
+
+**Subscriber CPU sampled** (`--monitor-peers`, 400 subscribers, artifacts
+`e2e-peers-2026-12-21-bf3-{baseline,fast8}-notrace`, every copy delivered):
+
+| | Baseline | Stage 2 |
+| --- | --- | --- |
+| p50 / p99 / p99.9 / max | 3.70 / 7.47 / 7.93 / 8.52 ms | 3.11 / 7.41 / 8.32 / 12.6 ms |
+| Subscriber process | 2.61 cores, busiest thread 0.05 | 2.85 cores, busiest thread 0.03 |
+| Relay process | 2.47 cores | 1.99 cores |
+
+- **The subscriber is not the limit.** It uses under 3 of winterfell01's 192
+  cores, spread over its threads, and each session has its own socket and
+  port, which the NIC's receive hash spreads over queues.
+- **What grows looks like one serial path for every packet the relay
+  sends.** Latency spreads evenly from the 1.3 ms floor to about 7.4 ms in
+  both relays, as if each object's 400 copies (about 6.8 MB, 4,800 packets)
+  leave one after another at about 1.3 µs a packet, or 7–8 Gbit/s. Eight
+  pool threads sending in parallel do not shorten it, so it sits after the
+  relay's own send. The card's software switch is the first suspect: the
+  SF's representor `en3f0pf0sf0` has counted 529 million received packets,
+  and if those flows are not offloaded, OVS forwards each packet in the Arm
+  kernel, which the relay's CPU figures do not include. Checking needs root
+  on the card (`ovs-appctl dpctl/dump-flows type=offloaded`, or softirq time
+  in `/proc/stat` across a run).
+- **If that holds, neither relay is measured here.** The gate would need the
+  switch path offloaded, or the relay on the physical port, before latency
+  says anything about the fan-out.
 
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
