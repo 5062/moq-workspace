@@ -362,6 +362,25 @@ copy was delivered in both runs.
   switch path offloaded, or the relay on the physical port, before latency
   says anything about the fan-out.
 
+**The switch is ruled out** (artifacts
+`e2e-switch-2026-12-21-bf3-baseline-notrace`, the baseline at 400
+subscribers, p99 7.34 ms, every copy delivered). OVS runs with
+`hw-offload="true"`, and the SF's flows sit in the tc (hardware) table.
+Sampled every 15 s across the run, the card's softirq time stayed at 0.001
+cores, OVS's software datapath forwarded no packets, and the representor's
+counters moved by one or two packets. The 529 million are older traffic.
+
+Congestion control is not it either. In the traced 400-subscriber
+baseline, sends blocked on pacing 3,718 times and on the congestion window
+1,620 times in 22 s, all on 29 of the 400 connections: about 2% of copies,
+not the even spread every connection shows.
+
+What is left is shared by both relays and grows with subscribers: the
+relay's one DPDK poller, which receives every acknowledgement (and in the
+baseline sends every packet), and the subscriber host's kernel receive,
+whose softirq time is not in the subscriber process's CPU. Softirq per core
+on winterfell01 across one run tells the second apart without root.
+
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
 cores against the baseline's 9.95 ms.
