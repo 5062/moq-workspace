@@ -65,11 +65,36 @@ Two consequences shape the plan:
 - [x] Commit the offload work on `dpa-first-transmission`; everything below
   builds on it. Commit the DOCA sealer to a `doca-sealer` branch, whose shim
   Stage 1's engine mode reuses.
-- [ ] Offload the UDP checksum to the NIC in the DPDK socket (software plan,
-  step 0). It is still computed in `write()` in
-  `deps/quinn/quinn/src/runtime/dpdk.rs` and is about 13% of worker CPU.
-- [ ] Re-run `moq-dev-moq-dpdk-bf3` at 400 and 800 subscribers at those pins:
+- [x] Offload the UDP checksum to the NIC in the DPDK socket (software plan,
+  step 0). The socket requests IPv4 and UDP checksum offload when the port
+  offers it and writes only the pseudo-header sum (workspace `847ee15`). Both
+  the BF3 scalable function and the x86 port offer it and log
+  `checksum="nic"`.
+- [x] Re-run `moq-dev-moq-dpdk-bf3` at 400 and 800 subscribers at those pins:
   worker CPU per copy and p99 forwarding latency. This is the baseline.
+
+#### Baseline (2026-12-21)
+
+Workspace `9f2f914`, phase 0's workload (16 KiB objects at 30 fps, 30 objects
+per group, a 20 s window). The relay ran on winterfell02's BlueField-3, the
+publisher on stark01, and the subscribers on winterfell01. Artifacts are under
+`artifacts/baseline-2026-12-21-bf3-subscribers{,-notrace}`. CPU per copy is
+relay CPU excluding the 1.0-core DPDK poller, divided by delivered copies per
+second; all of it is tokio worker time. p99 forwarding latency is the trace's
+`full_span` p99. Every copy was delivered in every run.
+
+| Subscribers | Worker CPU per copy, untraced | Worker CPU per copy, traced | p99 forwarding latency | Phase 0, untraced | Phase 0, p99 |
+| --- | --- | --- | --- | --- | --- |
+| 400 | 123 µs (1.48 cores) | 217 µs | 9.95 ms | 174 µs | 12.7 ms |
+| 800 | 135 µs (3.23 cores) | not captured | not captured | 187 µs | not run |
+
+- **Per-copy CPU fell about 29% from phase 0**, more than the checksum's
+  estimated 13%. Phase 0 ran on winterfell01's BlueField-3 at older pins with
+  the subscribers on winterfell02, so the card, the pins, and the subscriber
+  host changed as well; the drop is not all the checksum.
+- **The traced 800-subscriber run failed**: LTTng discarded 24.8 M events.
+  Stage 2's gate is at 400 subscribers, so the baseline above is enough for
+  it.
 
 ### 1. Build-and-seal call in the Quinn fork — 5–7 days
 
@@ -127,7 +152,7 @@ number.
 
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
-cores against 12.7 ms measured.
+cores against the baseline's 9.95 ms.
 
 ### 3. Grants — 5–10 days, only if Stage 2 passes
 
