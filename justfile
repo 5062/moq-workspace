@@ -74,6 +74,13 @@ build-moq-dev-moq:
 build-moq-dev-moq-dpdk:
     QUINN_BUILD_DPDK=1 just _cargo relays/moq-dev-moq build --release -p moq-relay --features moq-relay/trace --target-dir target/dpdk
 
+# The DPDK relay that can also seal 1-RTT packets on a BlueField-3's AES-GCM engine.
+# It needs DOCA's headers under /opt/mellanox/doca (or `QUINN_DOCA_DIR`), so it builds
+# only on the DPU, and seals on the engine only when `QUINN_DOCA=1` is set at launch;
+# see deps/quinn/quinn-proto/src/crypto/doca.rs.
+build-moq-dev-moq-dpdk-doca:
+    QUINN_BUILD_DPDK=1 QUINN_BUILD_DOCA=1 just _cargo relays/moq-dev-moq build --release -p moq-relay --features moq-relay/trace --target-dir target/dpdk-doca
+
 # Build the traced Cloudflare moq-rs relay against the pinned toolkit and forks.
 build-cloudflare-moq-rs:
     just _cargo relays/cloudflare-moq-rs build --release -p moq-relay-ietf --features trace

@@ -1,0 +1,30 @@
+# moq-dev-moq-dpdk-bf3 with 1-RTT packets sealed on the BlueField-3's AES-GCM
+# engine, to compare with that profile on the same DPU. Host setup, the DPDK
+# settings, and the relay's flags are the same; see moq-dev-moq-dpdk-bf3.toml.
+# Build: `just build-moq-dev-moq-dpdk-doca` on the DPU.
+#
+# `QUINN_DOCA=1` makes the relay install a rustls provider whose AES-GCM QUIC keys
+# Quinn seals per transmit (up to 10 packets) on the engine, in place in each
+# connection's send buffer, through DOCA. Header protection, handshake packets,
+# and decryption stay on the Arm cores. relay.log says "quinn doca: sealing 1-RTT
+# AES-GCM packets on the engine" when the provider is installed, and says so if the
+# engine does not start or fails its check against aws-lc, after which the relay
+# seals on the CPU as moq-dev-moq-dpdk-bf3 does.
+checkout = "relays/moq-dev-moq"
+relay_bin = "/home/jmp7jv/moq-caps/setpriv"
+relay_args = [
+  "--inh-caps", "+net_raw,+net_admin,+ipc_lock,+sys_rawio",
+  "--ambient-caps", "+net_raw,+net_admin,+ipc_lock,+sys_rawio",
+  "--", "/home/jmp7jv/moq-workspace/relays/moq-dev-moq/target/dpdk-doca/release/moq-relay",
+  "--server-bind", "[::]:{port}",
+  "--server-backend", "quinn",
+  "--server-version", "{protocol}",
+  "--tls-generate", "localhost",
+  "--auth-public", "",
+]
+relay_qlog_args = ["--server-quic-qlog", "{qlog}"]
+relay_build = "cd \"$(git rev-parse --show-superproject-working-tree)\" && NIX_CONFIG='extra-experimental-features = nix-command flakes' nix develop --command just build-moq-dev-moq-dpdk-doca"
+relay_graceful_stop = false
+transport_profile = "quinn"
+relay_env = { QUINN_DPDK_EAL = "-l 15 -a auxiliary:mlx5_core.sf.2 --in-memory", QUINN_DPDK_ADDR = "10.200.0.51", TOKIO_WORKER_THREADS = "8", QUINN_DOCA = "1" }
+relay_url = "https://10.200.0.51:{port}"
