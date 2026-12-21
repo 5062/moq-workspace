@@ -313,6 +313,27 @@ copy was delivered in both runs.
   shared 7.4 ms needs placing: the same pair of runs at a small fan-out
   (10 subscribers) gives the floor that the fan-out does not cause.
 
+**The floor at 10 subscribers** (same hosts and pins, artifacts
+`e2e10-2026-12-21-bf3-{baseline,fast8}-notrace`, every copy delivered):
+
+| End to end, untraced | Baseline | Stage 2 |
+| --- | --- | --- |
+| p50 | 1.02 ms | 0.96 ms |
+| p99 | 1.33 ms | 1.26 ms |
+| p99.9 | 1.65 ms | 1.65 ms |
+| Max | 2.06 ms | 2.08 ms |
+
+- **The path without fan-out costs 1.3 ms at p99**, so about 6 ms of the
+  7.4–7.6 ms at 400 subscribers grows with the number of subscribers.
+- **The pool's walk does not account for it.** The floor plus the untraced
+  walk (about 1.85 ms) is about 3.2 ms, under the 3.70 ms mark, yet Stage 2
+  measures 7.6 ms at 400. Both relays land on the same p99, so whatever
+  grows is common to them: the relay's receive, acknowledgement and
+  poller work, or the single subscriber process taking 400 connections'
+  12,000 objects a second. The next measurement is CPU on the subscriber
+  host, or the 400 subscribers split across processes, to tell the two
+  apart.
+
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
 cores against the baseline's 9.95 ms.
