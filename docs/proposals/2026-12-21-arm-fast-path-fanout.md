@@ -196,9 +196,47 @@ number.
   the pool, not a loom model. `drop_unfinished_warns` fails about 3 runs in 40
   under `cargo test` at moq-dev's base `a1e0ca32` as well, where tests share a
   process.
-- [ ] Gate at 400 subscribers: p99 forwarding latency at most half the
+- [x] Gate at 400 subscribers: p99 forwarding latency at most half the
   baseline, and worker CPU per copy at most 70% of it. Record the result
-  either way.
+  either way. **Failed on latency on 2026-12-21; CPU passed by 1 µs.**
+
+#### Gate (2026-12-21)
+
+Workspace `de79324`, `moq-dev-moq-dpdk-bf3-fast` with four pool threads on
+cores 11–14, the baseline's workload, hosts and window, measured the same
+way. Artifacts are under `artifacts/stage2-2026-12-21-bf3-fast{,-notrace}`.
+Every copy was delivered in both runs.
+
+| | Baseline | Stage 2 | Mark |
+| --- | --- | --- | --- |
+| Worker CPU per copy, untraced | 123 µs | 85 µs: 52 tokio workers, 32 pool | ≤ 86 µs, passed |
+| Worker CPU per copy, traced | 217 µs | 176 µs: 85 workers, 92 pool | |
+| p99 forwarding latency, traced | 9.95 ms | 9.60 ms | ≤ 4.98 ms, failed |
+
+- **The pool spends 32 µs on a copy**, 2 µs over the 15–30 µs expected,
+  and the four threads split the work evenly (0.10 cores each
+  untraced). The tokio workers still spend 52 µs per copy, against 40–50 µs
+  expected for the whole copy: what is left on them (acknowledgements,
+  timers, receiving the object, `run_group`'s park and hand-back) is now most
+  of the cost.
+- **Latency did not move because a thread writes its share one copy after
+  another.** The copy's wait before it starts is a 4.8 ms median and 9.5 ms
+  p99. A share is 100 subscribers, and a traced copy takes the pool 88 µs, so
+  the last copy in a share starts about 8.8 ms after the frame completes. The
+  pool also forwards only complete frames, where `run_group` streamed chunks
+  as they arrived. Untraced, a copy takes 32 µs and the walk about 3.2 ms,
+  but the latency metric needs the trace, which costs the pool 2.75 times
+  the CPU.
+- **A first run sent every copy through one thread** (`-one-thread`
+  artifacts): the IETF control-stream adapter did not pass the connection
+  ID on, so every stream landed in the first share. Traced, that thread fell
+  behind by seconds and delivered 66% of the copies. moq-dev `b6ad05cd` fixes
+  it.
+- **What would move p99**: more pool threads, so each walks fewer copies; a
+  per-copy cost nearer the build's 1.4 µs a packet (a 16 KiB copy is 12
+  packets, about 17 µs); and tracing that costs the pool less, so the traced
+  run is closer to the untraced one. Grants (Stage 3) remove the
+  connection lock from the walk but not the serial walk itself.
 
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
