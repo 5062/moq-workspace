@@ -1,0 +1,193 @@
+# A fast path for fan-out on the BlueField-3 Arm cores
+
+Status: proposed plan. No code has changed. Effort figures are estimates in
+working days; the gains are arithmetic on earlier measurements until Stage 2
+measures the relay.
+
+## Objective
+
+Find out whether sending an object's copies from a tight loop on dedicated Arm
+cores, with moq-dev and Quinn kept as the slow path, shortens p99 forwarding
+latency and lowers Arm CPU per copy on the BlueField-3. If it does, replace the
+per-copy call into Quinn with grants made ahead of the object, which is the
+part that is new.
+
+This follows the
+[offload proposal](2026-11-29-quic-fanout-offload-bluefield3.md) and competes
+with the [software plan](2026-12-10-moq-dev-relay-per-copy-cpu.md): its Stage 2
+overlaps that plan's step 4.
+
+## What already exists
+
+- **The Arm cores are the faster sender.** One Arm core builds, seals,
+  header-protects, and sends a 1,274-byte packet in 1.0 µs; a DPA thread with
+  the AES-GCM engine takes 3.6 µs, and seven Arm cores match the DPA path's
+  peak (`experiments/dpa-aes/arm-fanout-2026-12-15.txt`). A 15-packet copy is
+  therefore about 15 µs on one Arm core.
+- **Quinn can account for packets it did not build.**
+  `Connection::offload_stream` reserves packet numbers and records the packets
+  as in flight; `offload_sent` releases the connection once they have left.
+  This is one commit on the Quinn fork's branch `dpa-first-transmission`,
+  checked out at `deps/quinn-dpa-offload`. Acknowledgement, loss, and retransmission pass
+  against unmodified clients, including remote ones
+  (`quic-offload`, `quic-hold`, `quic-remote` notes of 2026-12-15).
+- **What the stack still costs per copy.** With the DPA sending a 64-packet
+  copy, Quinn spends 65–76 µs against 152–166 µs when it sends itself
+  (`quic-arm-cost-2026-12-15.txt`). Of the remainder, 33–40 µs is
+  acknowledgements and timers and 16–19 µs is writing the stream.
+- **The engine saves Arm CPU only when it is kept full.** Driven from an Arm
+  core, it costs that core about 0.2 µs per 1,200-byte seal with 4,096 seals in
+  flight, holds 4.7–4.9 M seals/s per core from 1 to 16,384 keys, and reached
+  9.8 M/s on two cores, still limited by the cores rather than the engine. With
+  one seal in flight it costs about 1.2 µs, no better than software, and a seal
+  takes 1.2–2.9 µs against 0.8 µs in software (`gcm-fanout` and `gcm-open`
+  notes of 2026-12-01). Each copy's plaintext must be copied in first, and
+  header protection stays in software. The DOCA sealer written on 2026-12-01,
+  on the `doca-sealer` branches of the Quinn and moq-dev forks and the
+  workspace, seals at most 10 packets per call behind one lock: the shallow
+  case.
+
+Two consequences shape the plan:
+
+- **The Quinn-level saving on Arm is small.** Quinn's own send costs 1.8–1.9 µs
+  per packet in that harness and the tight loop 1.0 µs, nearly all of it
+  AES-GCM, which is why Stage 1 also tries the engine. Most of the relay's
+  gain has to come from the MoQ layer (about 35% of worker CPU) and from
+  wakeups, neither of which the harness has. Only the relay can test the idea.
+- **Nothing connects these pieces to the relay.** The harness drives
+  `quinn-proto` directly; moq-dev, the `quinn` runtime, and the DPDK socket are
+  untouched.
+
+## Plan
+
+### 0. Settle the base — 1 day
+
+- [x] Commit the offload work on `dpa-first-transmission`; everything below
+  builds on it. Commit the DOCA sealer to a `doca-sealer` branch, whose shim
+  Stage 1's engine mode reuses.
+- [ ] Offload the UDP checksum to the NIC in the DPDK socket (software plan,
+  step 0). It is still computed in `write()` in
+  `deps/quinn/quinn/src/runtime/dpdk.rs` and is about 13% of worker CPU.
+- [ ] Re-run `moq-dev-moq-dpdk-bf3` at 400 and 800 subscribers at those pins:
+  worker CPU per copy and p99 forwarding latency. This is the baseline.
+
+### 1. Build-and-seal call in the Quinn fork — 5–7 days
+
+- [ ] Add `Connection::offload_build` to `quinn-proto`: `offload_stream`'s
+  bookkeeping, plus writing each packet (short header, one STREAM frame,
+  seal, header protection) into buffers the caller supplies. It runs under the
+  connection's lock and uses the connection's own keys, so it needs no key
+  export, no key-phase handling by the caller, and no hold.
+- [ ] Cover it with the fork's offload test: bytes on the wire equal what
+  `poll_transmit` would send for the same stream data, and a withheld packet is
+  resent.
+- [ ] Add an `arm` mode to `experiments/dpa-aes/quic-open` that calls it from
+  1–8 threads, and report stack time per copy beside the existing `stack` and
+  DPA rows.
+- [ ] Let `offload_build` stop before sealing and return each packet's span,
+  nonce, and key, so a caller can seal on the engine. Header protection keys do
+  not change when the packet keys update, so the caller can hold them.
+- [ ] Add an `engine` mode beside `arm`: each thread has its own engine
+  context, posts the seals of a whole object's fan-out, applies header
+  protection as they complete, and sends. Sweep 1–4 threads and seals in
+  flight from 1 to 4,096, and report Arm CPU per packet and time per copy.
+- [ ] Gate: building and sealing cost at most 1.3 µs per packet in `arm` mode.
+  If not, the fast path is no faster than `poll_transmit` and the plan stops.
+  Stage 2 uses `engine` mode if, at the depth a 400-subscriber fan-out gives,
+  it takes at most half of `arm` mode's Arm CPU per packet and no longer per
+  copy; otherwise `arm` mode.
+
+### 2. Fan-out loop in the relay — 5–8 days
+
+This is the largest and riskiest stage, and the first that yields a relay
+number.
+
+- [ ] `quinn` and `deps/web-transport`: expose one call on a send stream that
+  writes a payload, runs `offload_build` into DPDK buffers, and sends them on
+  the calling thread's transmit queue.
+- [ ] moq-dev: a pool of pinned threads outside Tokio, and per track a table of
+  subscribers at the live edge whose group stream is open. When a frame
+  completes, each thread walks its share of the table and makes that one call
+  per subscriber. In `engine` mode a thread posts the seals of its whole
+  share first, then protects and sends each packet as its seal completes.
+- [ ] One owner per subscriber. `Publisher::run_group` parks while its
+  subscriber is in the table and takes it back when a write comes up short,
+  the subscriber falls behind, or the stream closes. Group opening, catch-up,
+  and cancellation stay in `run_group`.
+- [ ] Keep the copies visible to tracing. Fast-path copies must emit the same
+  object and packet events, or the workspace cannot compute forwarding
+  latency. Reuse the existing events; change the contract only if that fails.
+- [ ] Add `profiles/moq-dev-moq-dpdk-bf3-fast.toml` with the number of fast
+  cores as a launch setting.
+- [ ] Run `just rs loom` and `just test` in moq-dev, then `check-all` for the
+  pins.
+- [ ] Gate at 400 subscribers: p99 forwarding latency at most half the
+  baseline, and worker CPU per copy at most 70% of it. Record the result
+  either way.
+
+Expected, from the profile and the notes above: 15–30 µs per copy on the fast
+cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
+cores against 12.7 ms measured.
+
+### 3. Grants — 5–10 days, only if Stage 2 passes
+
+Stage 2 still takes each connection's lock and reserves packets after the
+object arrives. Stage 3 removes both.
+
+- [ ] Before each object, the slow path writes a row per subscriber: a
+  packet-number range, a byte credit within the congestion window, the keys,
+  and an expiry at the object's delivery deadline.
+- [ ] The fast path sends from rows without the connection lock and returns one
+  completion per copy; Quinn records those in a batch.
+- [ ] `offload_sent`'s hold becomes the owner flag: Quinn claims a row to
+  retransmit, send control frames, or revoke the grant.
+- [ ] Measure the difference from Stage 2: time on the object's critical path,
+  and waits between the fast path and acknowledgement processing.
+
+The row format is close to the 64-byte ring entry the DPA sender already
+reads, so the same grants could feed the DPA later.
+
+### 4. Evaluation — 5 days or more
+
+- [ ] 100 to 1,600 subscribers, with the software plan's relay as the
+  baseline, not today's.
+- [ ] Loss at the subscribers, which moves copies back to the slow path.
+- [ ] A workload with periodic large keyframes.
+
+## Effort
+
+| To reach | Stages | Working days |
+| --- | --- | --: |
+| First relay number, go or stop | 0–2 | 11–16 |
+| Grants working | 0–3 | 16–26 |
+| Results fit for a paper | 0–4 | 21–31 or more |
+
+## Not in this plan
+
+- The DPA as the sender. It is slower than the Arm cores on this card.
+- Handling clean acknowledgements on the fast path, and ordering copies across
+  connections. Both follow from grants and wait for Stage 3.
+- Running the slow path on the x86 host.
+
+## Risks
+
+- **Stage 2 is the software plan's step 4 on dedicated cores.** If it passes,
+  the result so far is a software optimisation. The research claim rests on
+  Stage 3 adding something measurable.
+- **Lost wakeups and double writes.** Handing a subscriber between `run_group`
+  and the table is the likeliest source of bugs; loom is the guard.
+- **Upstream distance.** Stage 2 replaces moq-dev's session-scoped publishing
+  for live subscribers and stays in the fork.
+- **Fixed cores.** Fast cores that poll burn power when idle and are wasted
+  when load shifts to acknowledgements.
+- **The estimates.** They combine a relay profile without frame pointers with
+  a single-threaded harness; Stage 0 and Stage 1 replace both.
+
+## Where the changes go
+
+- `deps/quinn`: checksum offload on `moq-trace/quinn-0.11`; `offload_build`
+  and the stream call on `dpa-first-transmission`; the DOCA shim on
+  `doca-sealer`, merged into `dpa-first-transmission` if `engine` mode passes.
+- `deps/web-transport` and `relays/moq-dev-moq`: their own branches, following
+  each repository's instructions.
+- Workspace: the profile, then the pins once those commits exist.

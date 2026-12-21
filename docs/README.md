@@ -22,6 +22,8 @@
   proposes moving per-subscriber QUIC transmission to the DPA.
 - [Cutting moq-dev relay CPU per copy in software](proposals/2026-12-10-moq-dev-relay-per-copy-cpu.md)
   proposes fixing the checksum, wakeup, and write overheads a BF3 profile found.
+- [A fast path for fan-out on the BlueField-3 Arm cores](proposals/2026-12-21-arm-fast-path-fanout.md)
+  proposes sending copies from dedicated Arm cores, then granting them ahead of the object.
 
 When a proposal ships, update the guide that describes the current behavior.
 Archive the proposal if it contains rationale or evidence worth keeping.
