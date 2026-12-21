@@ -1,0 +1,67 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0; clients on winterfell02, 10.200.0.4.
+An object had to be exactly 64 full packets, because ring slot i could only seal data frame
+i. A relay's objects are smaller and end in a short packet (16 KiB is 13 full frames of
+1192 B and one of 888). Can an object be any length up to 64 frames?
+
+What changed
+- A ring entry says which data frame it carries (quic_desc.at, 16 bits taken from the
+  header-protection key's index), and its length is the one its STREAM frame header
+  states. The thread seals and sends that many bytes and writes the IPv4 and UDP lengths
+  into the frame header.
+- A slot of a sending thread has a memory key for each of the 64 data frames, 4,096 a
+  thread, so any packet of an object can sit in any slot. A copy takes as many ring
+  entries as it has packets; copies of several connections share a lap.
+- The sender's line carries the object's length; it says "out N" for a copy when the ring's
+  head has passed its last packet. Its check against OpenSSL goes by each entry's own
+  length, frame and the key it was sealed under.
+- The harness and its clients take bytes=N (default 76,288, the 64 packets as before).
+
+$ ./quic-open.sh enp3s0f0s0 18 256 "" remote 12 16384                               (on the card)
+$ quic-open/target/release/quic-open 10.200.0.4 conns=256 bytes=16384 client 10.200.0.1   (on winterfell02)
+
+Clients on winterfell02, a 16,384-byte object (14 packets); the sender's first ring entry
+to its last packet out, second and third object:
+ threads    64 connections    256 connections
+  1         4.99 ms           19.9 ms
+  4         1.30 ms
+  8                           3.0-3.5 ms
+ 12         0.85-1.06 ms      2.8-3.8 ms
+
+Findings
+- With the clients on winterfell02, 16 runs: 1, 5,000, 16,384, 30,000 and 76,288 bytes, 4 to
+  256 connections, 1 to 12 threads, 4 with a datagram withheld. Every client read every
+  object whole, and a server found a packet lost exactly when one was withheld. On the
+  card with the clients in the harness, 13 runs pass, among them 1, 1,192, 1,193 and 76,287
+  bytes. In software on the workstation every size from 1 byte to 76,288 passes (36 runs),
+  and two processes on loopback at 16,384 and 30,000 bytes (16).
+- A 16 KiB object reaches 256 connections in about 3 ms on 8 or 12 threads, 20 ms on one.
+  More threads than 8 do not help: 256 copies in 3 ms is about 12 us a copy, which I take
+  to be the one Arm thread that reads a text line a copy; not separated.
+- Arm time in the servers' stacks for a copy of 14 packets: 27-34 us with 64 or 256
+  connections, about 2 us a packet.
+- First tried: one key a slot that lists the slot's header bytes before each of the 64
+  frames, the request starting to read at its frame. It worked, and the engine was slower
+  the further down the list it read. At 12 threads and 256 connections, 14-packet objects
+  took 4.0-4.2 ms from frames 50-63 against 3.3-3.6 ms from frames 0-13, and 64-packet
+  objects 11.7 ms where they had taken 8.7-10.0. With a key for each slot and frame they
+  take 8.9-9.6 ms again. On one thread the two differ by 1%.
+- The price is 4,096 keys a thread: a run on 12 threads takes 28 s from start to end
+  where one on a single thread takes 11 s, nearly all of it before the first object.
+- The sender's own check failed at first, on packets that were right: it used a
+  connection's current key for entries sealed before a key update, which a lap of several
+  objects now holds. It remembers the key with the entry.
+- 64-packet objects are as before on one thread (22.8 ms for 64 connections, 22.5-22.7
+  before this change).
+
+Not checked: the object's bytes are still the pattern the sender makes at start, a prefix
+of it for a shorter object; real data needs its own memory and keys. Objects of different
+lengths mixed in one run. More than 64 frames. The benchmark's send and in-place sweeps
+after the changes to the thread (recv passes): a non-quic request takes the same path with
+constants. Clients elsewhere tell an object's datagrams by their length, so a last frame as
+short as one of the stack's own packets can be miscounted there; only the 1-byte run could
+be, and it passed. One on-card run of 4 connections took 1.71-1.74 ms an object where the
+two after it took 1.43; not explained.
+
+Later: the send sweep was rerun on these sources by another session (arm-fanout-2026-12-15.txt):
+"gather 16 1280 send" passes in both completion modes, peak 6.33 M packets/s at 48 threads,
+as before. The in-place sweep is still not rerun.

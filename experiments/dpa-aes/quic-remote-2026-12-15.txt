@@ -1,0 +1,79 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0; clients on winterfell02, 10.200.0.4,
+whose port is the host function of a BlueField-3 of its own (same firmware).
+Does the DPA sender work for clients on another machine, with their acknowledgements coming
+back over the wire? Until now the clients ran in the harness on the card
+(quic-address-2026-12-15.txt). The harness now splits: "remote" servers on the card listen on
+the netdev's address, 10.200.0.1:4443, and "client" is the same program on winterfell02, one
+UDP socket a client. Handshake, acknowledgements and the servers' own packets go through the
+card's kernel socket; an object's first transmission goes from the DPA thread straight to
+each client's address, from the address the clients know their servers by.
+
+$ ./quic-open.sh enp3s0f0s0 18 256 "" remote                                        (on the card)
+$ quic-open/target/release/quic-open 10.200.0.4 conns=256 client 10.200.0.1         (on winterfell02)
+
+ connections   runs   passed   64 packets x connections out after
+ 4                8        8   1.40-1.43 ms
+ 16               2        2   5.6 ms
+ 64               3        3   22.3-22.5 ms
+ 256              4        4   89.4-90.1 ms
+
+Findings
+- All 17 runs pass, 6 of them with one of the objects' datagrams withheld by its client:
+  every client read three objects whole and as sent and was then closed by its server, every
+  server saw every object acknowledged, and a server found packets lost exactly when one was
+  withheld (1 lost, 1 STREAM frame of its own). No object datagram arrived out of order.
+  That took the two changes below; the first runs passed for the clients but not the servers.
+- A stack must not send on a connection while the sender still holds packets of it. A server
+  that answered a client during the burst sent a packet with a later number than the ones it
+  had reserved; by the kernel's path it reached the client first, and the acknowledgement
+  made the server call the reserved ones lost: 22 to 40 of an object's 64 in the first run,
+  none of them missing (the client had opened every frame), and the congestion window fell.
+  In one run of 4 connections 10 such datagrams came between an object's. The harness now
+  waits for the sender's word that the burst is out before any server sends; then none did.
+- The frames have to come from the netdev's MAC, not one of their own. With the made-up
+  source MAC they bore until now, each connection's first burst reached its client out of
+  order in most runs: its first 8 to 26 packets late, the very first one last (as packet
+  numbers arrived: 18-42 10-17 43-61 ..., or 11-22 24-74 10 75-...), later objects in order.
+  A client that acknowledged in between made its server call up to 62 packets lost. The same
+  bursts sent from the card's kernel socket came in order (6 runs of 4 to 64 connections),
+  and so did the DPA's on the card's own netdev (8 runs). With the reflector, a run after 45 s
+  of quiet showed it and the run right after did not. That fits the far BlueField's switch
+  taking a new flow's first frames by a slower path until the flow is in hardware; it was
+  not looked at there. The eswitch rules now tell the sender's frames by their send queue,
+  so the frames can bear the netdev's MAC and address, as the kernel's do: 0 out of order
+  in the 17 runs since.
+  It is rarer since, not gone: see the runs after the merge at the end.
+- Arm time in the servers' stacks per copy, with real acknowledgements: 54-61 us at 64 and
+  256 connections (acknowledgements and timers 24-26 us of it), where the clients in memory
+  cost 65-76 us (quic-arm-cost-2026-12-15.txt). In a run with a withheld datagram "sending"
+  grows with the harness's own polling while it waits for the loss timer (246 us at 256).
+- The benchmark's recv mode and the on-card and reflector cases still pass with the rules
+  by queue. In-process modes pass locally (30 of 30), as do the two processes on loopback
+  with the software sender (60 of 60 over the session).
+
+Not checked: a stack that keeps its own packets in order with the sender's per connection.
+Here every server waits for the whole burst, 90 ms at 256 connections, before it answers
+anything (the 27 ms round trip seen at 64 is not that wait but the handshakes', see
+quic-rings-2026-12-15.txt). The servers
+also do nothing for the seconds the sender takes to start. Loss on the wire: none occurred,
+only the one withheld datagram a run. The clients accept any certificate. One client
+machine on the netdev's own network, one thread polling all its sockets. The reflector case
+keeps the made-up source address (the clients there are on the card), and still sees a cold
+flow's disorder, which does no harm there. A copy cannot go to the card's own netdev in a
+remote run: the frames come from its address, and the kernel drops those. A source tree and
+build are left on winterfell02 in /localtmp/moq-offload.
+
+After the merge of the one-completion-per-batch change (mmo-batch-2026-12-15.txt; reap() and
+the completion-queue indices changed under quic mode, which still asks a completion a
+request): on the card 4, 4 with a datagram withheld, 64 and 256 connections pass, and so do
+4 and 64 with the reflector. With the clients on winterfell02, 20 runs of 4 to 256
+connections: every client read every object in all of them, 18 with nothing out of order,
+and 2 (both of 64 connections) with the first burst of one or two of the first connections
+served out of order as before (36-51 11 52-58 12-19 59 20-35 60-...; 11-55 57-69 71-75 10
+76-...); in one of the two a server called packets lost that were not. So the netdev's MAC
+made it rare (2 runs in 42 since, most runs before), and the cause is still on the far
+side of the wire and not looked at. 0 in 22 before the merge and 2 in 20 after does not
+tell whether the merge has a part in it.
+
+The hold is now in the Quinn fork, a connection at a time, and a reordered first burst no longer
+makes a server call packets lost: see quic-hold-2026-12-15.txt.

@@ -1,0 +1,66 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0 (0000:03:00.0), card otherwise idle.
+Can a QUIC stack keep a connection whose stream data it did not send? quic-open-2026-12-15.txt
+ended with the server closing on "unsent packet acked". The Quinn fork now has
+Connection::offload_stream (branch dpa-first-transmission, worktree deps/quinn-dpa-offload,
+not committed): it takes a stream's never-sent bytes out of the send path, gives each packet
+a packet number from the connection's own sequence, and records it as sent - in flight,
+ack-eliciting, carrying that STREAM frame - without building it. Acknowledgement, loss
+detection, congestion control and retransmission then run as for any packet.
+
+quic-open/ now has the fork as its server; the client is still quinn-proto 0.11 from
+crates.io. After the in-memory handshake the server's application writes 76,288 bytes on a
+stream and finishes it. "mmo_bench ... quic" gets the keys and the connection ID, sets up,
+and prints "ready"; only then does the server reserve 64 packets, and their numbers go to
+the sender on stdin. One DPA thread seals, header-protects and sends them as before. The
+client's acknowledgements go back to the server in memory, and so does whatever the server
+sends in answer. A third argument withholds one of the 64 datagrams from the client.
+
+$ ./quic-open.sh
+the server recorded 64 packets as sent without building them: numbers 9 to 73, one skipped on purpose
+sent 64 packets, numbers 9 to 73: stream 3, 76288 bytes
+64 datagrams arrived; the client took 64 STREAM frames and its application read 76288 bytes of stream server unidirectional stream 0, to the end, all as sent
+the server, given the client's acknowledgements: the whole stream is acknowledged; it counts 0 packets lost and built 0 STREAM frames itself; its round-trip estimate is 255.386813ms
+
+$ ./quic-open.sh enp3s0f0s0 18 64
+the server recorded 64 packets as sent without building them: numbers 9 to 73, one skipped on purpose
+sent 64 packets, numbers 9 to 73: stream 3, 76288 bytes
+64 datagrams arrived, number 64 withheld from the client; the client took 64 STREAM frames and its application read 76288 bytes of stream server unidirectional stream 0, to the end, all as sent
+the server, given the client's acknowledgements: the whole stream is acknowledged; it counts 1 packets lost and built 1 STREAM frames itself; its round-trip estimate is 200.982218ms
+
+Findings
+- The server accepts the acknowledgements and reports the stream finished, having built none
+  of its 64 packets: 2 of 2 runs on the card with nothing withheld (and 3 of 3 before the
+  reservation moved, below).
+- A lost offloaded packet is repaired in software. With datagram 1, 33 or 64 withheld (5 runs
+  on the card: 1, 33, and 64 three times) the server counts one packet lost, builds one
+  STREAM frame itself, and the client's application still reads the whole stream. Datagram
+  64 is the hard case: nothing later reveals the gap, so the probe timer has to.
+- Packet numbers are not consecutive. Quinn skips one at random to catch a peer that
+  acknowledges what it never got, so 64 packets usually span 65 numbers. The sender
+  therefore takes a number per packet, not a first number.
+- The moment of reservation is the send time the stack measures from. The first version
+  reserved before starting the sender, whose setup takes seconds; one run with datagram 64
+  withheld then did not finish in the test's 3 s, and none of the three runs since the
+  reservation moved after "ready" has failed. The round-trip estimate was not printed
+  before the change, so the cause is inferred, not measured. It is still 200-270 ms here on
+  a path with no wire: that is mmo_bench's control path from stdin to the DPA thread, not
+  the DPA.
+- quinn-proto's own tests pass with the hook in (314, one of them new: three offloaded
+  packets that nobody sends are found lost and resent, and the peer reads the stream).
+- With a software sender in place of the card ("quic-open 127.0.0.1 [drop=N] soft", same
+  packets by ring), 12 runs with nothing withheld and 14 with one datagram withheld pass.
+  mmo_bench's recv mode still passes after the change to per-packet numbers.
+
+Not checked: everything quic-open-2026-12-15.txt lists, which still holds. The server's
+congestion window was raised to twice the stream so that one call reserves it all; with the
+default window the call returns about ten packets and the rest goes out in software, and
+nothing here calls it again as acknowledgements open the window. Offloaded packets are not
+paced and not seen by quic_trace, and a key update between reservation and send would
+break them (marked "shortcut" on the method). The server sent nothing else while the DPA
+packets were in flight, so reordering between software and DPA packets is untested. One
+packet withheld per run; no burst loss, no late arrival. The send sweep was not rerun
+after the DPA loop began reading packet numbers from a table. The Quinn relay does not
+call the hook: nothing above quinn-proto knows about it yet.
+
+Later the same day the sender became one that stays up and is fed through a ring, and the harness
+sends three streams: see quic-ring-2026-12-15.txt. The above describes them before that.

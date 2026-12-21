@@ -1,0 +1,31 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0 (0000:03:00.0).
+One AES-128-GCM seal (16 B AAD, 64 B plaintext, 16 B tag) posted by a DPA thread per queue pair.
+
+$ build/mmo_probe mlx5_0 
+mlx5_0: DPA process with pd 0x15, doorbell page 0x7fff00
+gate 1, FlexIO queue pair, buffers in Arm memory: refused. CQE opcode 0xd, syndrome 0x02, vendor 0x68, hardware 0xb0; side-record syndrome 0x00000000
+gate 2, queue pair with mmo, buffers in Arm memory: sealed. Ciphertext and tag match OpenSSL
+gate 2, queue pair with mmo, DPA memory for 'osd': refused. CQE opcode 0xd, syndrome 0x02, vendor 0x9d, hardware 0xa4; side-record syndrome 0x00000000
+$ build/mmo_probe mlx5_0 s
+mlx5_0: DPA process with pd 0x15, doorbell page 0x7fff00
+gate 1, FlexIO queue pair, buffers in Arm memory: refused. CQE opcode 0xd, syndrome 0x02, vendor 0x68, hardware 0xb0; side-record syndrome 0x00000000
+gate 2, queue pair with mmo, buffers in Arm memory: sealed. Ciphertext and tag match OpenSSL
+gate 2, queue pair with mmo, DPA memory for 's': refused. CQE opcode 0xd, syndrome 0x02, vendor 0x9d, hardware 0xa4; side-record syndrome 0x000000a4
+$ build/mmo_probe mlx5_0 d
+mlx5_0: DPA process with pd 0x15, doorbell page 0x7fff00
+gate 1, FlexIO queue pair, buffers in Arm memory: refused. CQE opcode 0xd, syndrome 0x02, vendor 0x68, hardware 0xb0; side-record syndrome 0x00000000
+gate 2, queue pair with mmo, buffers in Arm memory: sealed. Ciphertext and tag match OpenSSL
+gate 2, queue pair with mmo, DPA memory for 'd': refused. CQE opcode 0xd, syndrome 0x02, vendor 0x9d, hardware 0xa4; side-record syndrome 0x000000a4
+$ build/mmo_probe mlx5_0 o
+mlx5_0: DPA process with pd 0x15, doorbell page 0x7fff00
+gate 1, FlexIO queue pair, buffers in Arm memory: refused. CQE opcode 0xd, syndrome 0x02, vendor 0x68, hardware 0xb0; side-record syndrome 0x00000000
+gate 2, queue pair with mmo, buffers in Arm memory: sealed. Ciphertext and tag match OpenSSL
+gate 2, queue pair with mmo, DPA memory for 'o': refused. CQE opcode 0xd, syndrome 0x02, vendor 0x9d, hardware 0xa4; side-record syndrome 0x00000000
+
+The engine seals a request that a DPA thread posts, on a queue pair whose ring,
+completion queue and doorbell page are the DPA process's, if the queue pair was
+created with qpc_extension.mmo. flexio_qp_create cannot set that bit; a raw DevX
+create that copies FlexIO's own command and adds the bit is accepted.
+The side record, source and destination must each be in Arm memory: with any one
+of them behind a FlexIO DPA-memory key the request is refused (vendor syndrome
+0x9d). IBV_ACCESS_REMOTE_READ/WRITE on that key did not change this.

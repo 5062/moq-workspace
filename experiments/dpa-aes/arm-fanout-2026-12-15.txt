@@ -1,0 +1,168 @@
+BlueField-3 Arm side (16 Cortex-A78AE, OpenSSL 3.0.13), firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0, p0 at
+100 Gbit/s, nothing else running on the card. The two runs below were made one after the other.
+The same fan-out job done two ways: every packet is its own 16 B header + a shared 1,200 B
+payload, sealed with AES-128-GCM, header-protected, and sent as a 1,274 B UDP/IPv4 frame.
+Same header, IV, key rotation and frame both ways; a transmit rule counts and drops the
+frames, so none reaches a port.
+- Arm (arm_fanout.c): threads pinned to Arm cores seal and header-protect with OpenSSL and
+  send on a raw Ethernet queue pair each. No engine, no DPA. Every configuration first
+  checks one ring of 256 packets per thread against a fresh OpenSSL context per packet.
+- DPA (mmo_bench gather 16 1280 send): DPA threads post each seal to the AES-GCM engine, do
+  header protection in software and send; the Arm cores do nothing per packet. Every
+  configuration first checks one ring against OpenSSL.
+
+                                   Arm cores, OpenSSL          DPA threads + engine
+  one thread                       0.99 M packets/s            0.26 M packets/s
+  time a thread spends per packet  1.0 us (0.98 crypto,        3.6 us (6,666 cycles), and the
+                                   0.03 send)                  seal runs in the engine meanwhile
+  peak                             14.5-14.9 M on 16 cores     6.33 M on 48 threads
+  threads to send 6.3 M            7 cores (8 give 7.85 M)     48 of the 168 usable
+  with 16,384 keys in rotation     12.7 M on 16 cores          about 5.8 M (below)
+  Arm cores busy                   every core that sends       none
+
+- An Arm core alone builds and sends this packet about four times faster than a DPA thread
+  with the engine, and 16 of them send more than twice the DPA path's peak. Seven cores
+  equal everything the DPA path reaches.
+- The Arm side scales with cores (0.99 M on 1, 7.85 M on 8, 14.5 M on 16) and is limited by
+  the cores. The DPA path stops at the engine's rate for this layout (6.3 M; see
+  mmo-batch-2026-12-15.txt), whatever the thread count.
+- 100 Gbit/s is 9.6 M of these frames a second. The Arm side passes that with 10-12 cores
+  (11.1 M on 12) only because the frames are dropped before the port; the DPA path reaches
+  about two thirds of it.
+- Sending is cheap on the Arm: 26-37 ns a packet in bursts of 32, 250-300 ns one at a time.
+  Nearly all of an Arm core's microsecond is AES-GCM over 1,216 bytes.
+- Many keys cost the Arm side up to 15% (16 cores: 14.5 -> 12.5-12.8 M from 1 to 4,096 or
+  more keys; one core 0.99 -> 0.90 M).
+- What the DPA path buys is Arm cores, not speed: its 6.3 M packets/s take no Arm time per
+  packet, where the same rate costs 7 of the 16 Arm cores.
+
+Not checked: no frame of the Arm sender was received by a peer, so the checksums its queue
+pair asks the NIC for are unverified (the DPA sender's were, in mmo-send-2026-12-15.txt).
+The Arm check compares OpenSSL with OpenSSL; it covers context reuse, IV, key rotation and
+header protection, not the cipher. All 16 Arm cores were given to sending: a relay also
+runs its QUIC stack on them (acknowledgements, timers, receive), which is not here. The
+Arm threads spin on their completion queues. Other Arm options were not run: the engine
+driven from Arm cores with this layout, or another crypto library. One run each; the first
+Arm run, minutes earlier, was within 3%.
+
+$ ~/moq-caps/setpriv --inh-caps +net_raw --ambient-caps +net_raw -- build/arm_fanout mlx5_0
+16 Arm cores; 1200 B payload, 16 shared copies 1280 B apart, sealed and header-protected by OpenSSL, sent
+threads  burst   keys   Mpkts/s  Gbit/s core_ns/pkt  crypto_ns  send_ns
+      1      1      1      0.77     7.3        1307       1007      300
+      2      1      1      1.60    15.3        1251        998      254
+      4      1      1      3.14    30.2        1274        995      280
+      8      1      1      6.31    60.6        1267       1003      266
+     12      1      1      9.29    89.2        1291       1025      269
+     16      1      1     12.29   118.0        1302       1038      266
+      1      8      1      0.97     9.3        1036        984       51
+      2      8      1      1.95    18.7        1024        973       51
+      4      8      1      3.91    37.6        1022        969       53
+      8      8      1      7.72    74.1        1037        987       52
+     12      8      1     11.19   107.4        1072       1022       55
+     16      8      1     14.64   140.6        1093       1039       58
+      1     32      1      0.99     9.5        1006        979       27
+      2     32      1      2.01    19.3         995        969       26
+      4     32      1      4.04    38.8         991        964       26
+      8     32      1      7.85    75.3        1019        997       27
+     12     32      1     11.13   106.9        1078       1056       31
+     16     32      1     14.47   138.9        1106       1077       37
+     16     32     16     14.94   143.4        1071       1035       37
+      1     32     16      0.99     9.5        1011        985       26
+     16     32     64     14.59   140.0        1097       1058       40
+      1     32     64      0.98     9.4        1023        997       27
+     16     32    256     13.35   128.1        1199       1160       40
+      1     32    256      0.90     8.7        1107       1080       27
+     16     32   1024     12.80   122.9        1250       1206       44
+      1     32   1024      0.90     8.7        1109       1082       27
+     16     32   4096     12.49   119.9        1281       1241       41
+      1     32   4096      0.90     8.6        1115       1088       28
+     16     32  16384     12.72   122.1        1257       1218       40
+      1     32  16384      0.91     8.7        1104       1077       28
+the transmit rule dropped 201182086 frames, 1274.0 B each: all that were sent
+
+$ ~/moq-caps/setpriv --inh-caps +net_raw --ambient-caps +net_raw -- build/mmo_bench mlx5_0 gather 16 1280 send
+DPA clock 1.862 GHz; 168 threads, the first 12 on a core each; 1200 B payload, gather, 16 shared copies 1280 B apart, header protection and send
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+a completion per request:
+      1         1      1      0.13     1.2      0.13         7781        11715        6292
+     12         1      1      1.46    14.0      1.54         8203        12176        6540
+     24         1      1      2.85    27.3      2.97         8432        12589        6762
+     48         1      1      5.03    48.3      5.26         9542        14108        7577
+     96         1      1      5.69    54.6      5.94        16879        21192       11382
+    168         1      1      5.48    52.6      5.74        30666        32510       17461
+      1         2      1      0.15     1.4      0.15        13727        12311        6612
+     12         2      1      1.79    17.2      1.89        13397        11822        6350
+     24         2      1      3.53    33.9      3.68        13610        12143        6522
+     48         2      1      5.84    56.1      6.10        16436        13857        7443
+     96         2      1      5.72    54.9      5.96        33557        20633       11082
+    168         2      1      5.49    52.7      5.75        61164        30809       16547
+      1         4      1      0.18     1.7      0.19        22371        10030        5387
+     12         4      1      2.24    21.5      2.34        21439         9546        5127
+     24         4      1      4.14    39.8      4.56        23164         9796        5261
+     48         4      1      6.09    58.5      6.37        31506        11539        6197
+     96         4      1      5.77    55.4      6.00        66575        18066        9703
+    168         4      1      5.53    53.1      5.79       121477        27936       15004
+      1         8      1      0.20     1.9      0.21        40417         9067        4870
+     12         8      1      2.64    25.3      2.76        36399         8081        4340
+     24         8      1      5.07    48.7      5.30        37837         8438        4532
+     48         8      1      6.23    59.8      6.50        61640        10087        5418
+     96         8      1      5.75    55.2      6.02       133610        19516       10482
+    168         8      1      5.54    53.2      5.77       242412        29573       15884
+      1        16      1      0.22     2.1      0.23        72788         8165        4386
+     12        16      1      2.87    27.6      3.00        66896         7447        4000
+     24        16      1      5.54    53.2      5.79        69263         7719        4146
+     48        16      1      6.29    60.4      6.55       122044         8692        4669
+     96        16      1      5.76    55.3      5.98       266795        18379        9871
+    168        16      1      5.50    52.8      5.71       488555        30934       16614
+      1        32      1      0.25     2.4      0.26       128929         7225        3881
+     12        32      1      3.00    28.8      3.13       128107         7129        3829
+     24        32      1      5.80    55.6      6.06       132503         7376        3962
+     48        32      1      6.19    59.4      6.42       248157        11587        6223
+     96        32      1      5.69    54.6      5.90       539956        18471        9921
+    168        32      1      5.49    52.7      5.69       979830        30760       16521
+one completion per batch posted together:
+      1         1      1      0.12     1.1      0.12         8415        12803        6876
+     12         1      1      1.46    14.0      1.54         8205        12178        6541
+     24         1      1      2.86    27.5      2.99         8378        12494        6711
+     48         1      1      4.93    47.3      5.15         9739        14517        7797
+     96         1      1      5.69    54.7      5.95        16858        21190       11381
+    168         1      1      5.47    52.5      5.73        30718        32515       17464
+      1         2      1      0.16     1.6      0.17        12354         9931        5334
+     12         2      1      2.00    19.2      2.09        11993         9458        5080
+     24         2      1      3.72    35.7      3.88        12893        10105        5427
+     48         2      1      6.06    58.2      6.32        15839        10792        5796
+     96         2      1      5.76    55.3      6.00        33336        18199        9775
+    168         2      1      5.54    53.2      5.80        60651        28525       15321
+      1         4      1      0.18     1.8      0.19        21674         8942        4802
+     12         4      1      2.42    23.2      2.53        19845         8006        4300
+     24         4      1      4.62    44.3      4.81        20801         8338        4478
+     48         4      1      6.25    60.0      6.52        30740         9025        4847
+     96         4      1      5.80    55.7      6.04        66172        11314        6077
+    168         4      1      5.57    53.4      5.82       120752        13228        7105
+      1         8      1      0.23     2.2      0.24        34256         7166        3849
+     12         8      1      2.72    26.1      2.84        35257         7276        3908
+     24         8      1      5.21    50.1      5.43        36827         7523        4040
+     48         8      1      6.26    60.1      6.51        61347         7954        4272
+     96         8      1      5.83    56.0      6.06       131733         9018        4844
+    168         8      1      5.55    53.3      5.80       242106        11433        6141
+      1        16      1      0.25     2.4      0.26        64612         6831        3669
+     12        16      1      2.90    27.8      3.02        66290         6909        3711
+     24        16      1      5.56    53.4      5.79        69065         7129        3829
+     48        16      1      6.33    60.7      6.57       121418         7475        4015
+     96        16      1      5.48    52.7      5.72       280063         9115        4896
+    168        16      1      5.26    50.5      5.54       510764        10857        5831
+      1        32      1      0.26     2.5      0.27       124958         6666        3580
+     12        32      1      3.00    28.8      3.11       128178         6737        3619
+     24        32      1      5.78    55.5      6.01       132764         6957        3736
+     48        32      1      6.25    60.0      6.60       245746         7234        3885
+     96        32      1      5.75    55.2      6.03       534544         8793        4723
+    168        32      1      5.51    52.9      5.74       976001        10465        5621
+one completion per batch, by key count:
+     48        16     16      6.32    60.7      6.57       121438         7430        3991
+     48        16     64      6.32    60.7      6.57       121431         7426        3988
+     48        16    256      6.32    60.7      6.57       121475         7415        3983
+     48        16   1024      6.32    60.7      6.57       121443         7416        3983
+     48        16   4096      6.32    60.7      6.57       121453         7496        4026
+     48        16  16384      5.78    55.5      6.12       132959        13629        7320
+every checked output starts with its AAD
+the transmit rule dropped 427136641 frames, 1274.0 B each: all that were sent

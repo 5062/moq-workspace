@@ -1,0 +1,57 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0; far machine winterfell02, 10.200.0.4.
+Can the DPA sender address each copy to its own subscriber, and do the packets leave the card?
+Until now every frame had one destination, the card's own netdev (quic-fanout-2026-12-15.txt).
+A ring entry now also carries the subscriber's MAC, IPv4 address and UDP port, in the same
+64 bytes, and the DPA thread writes them over the frame header before it sends. The sender
+takes an address per connection, reads a neighbour's MAC from the kernel's table once at
+start, and installs two eswitch rules for its frames: to the netdev's MAC by its
+representor, to any other MAC by the uplink (p0).
+
+$ python3 reflect.py 10.200.0.4 20000 256 10.200.0.1 4443           (on winterfell02)
+$ ./quic-open.sh enp3s0f0s0 18 256 "" 10.200.0.4:20000              (on the card)
+
+Odd-numbered connections' copies go to winterfell02, each to a port of its own; the
+reflector there sends every datagram back from the port it came to, to the harness, whose
+clients read them. Even-numbered ones go to the harness directly, as before. The harness
+fails a datagram that comes from another address than its connection's.
+
+ connections   far ones   runs   passed   64 packets x connections out after
+ 1                    0      1        1   0.35 ms
+ 4                    2      6        6   1.40-1.43 ms
+ 5                    2      1        1   1.74-2.02 ms
+ 16                   8      2        2   5.6 ms
+ 64                  32      4        4   22.4-22.6 ms
+ 256                128      3        3   89.4-90.2 ms
+ 256, far ports from 4600    2        0   see below
+
+Findings
+- All 17 runs on ports clear of 4791 pass, 6 of them with one datagram withheld: every
+  client read every object whole, every server saw it acknowledged, no datagram came from
+  an address other than its connection's. One more run of 4 with no far address passes.
+- The far copies went out on the wire: p0's tx_packets_phy grew by 6,145-6,146 over a run of
+  64 connections (32 x 64 x 3 = 6,144) and by 24,577-24,579 over a run of 256 (24,576), and
+  rx_packets_phy by as much. winterfell02's kernel counted no UDP checksum or buffer error.
+  The reflector on ports 20000-20255 passed on 79,872 datagrams: every far one of its five runs.
+- A packet costs the DPA thread about 5.5 us where it was 5.3 us: 182,000 packets a second.
+- Both runs of 256 with far ports 4600-4855 failed on connection 191 alone, port 4791: none
+  of its 128 datagrams reached the reflector, and Quinn resent the stream itself (64 lost,
+  54 frames of its own), after which its congestion window no longer held the next object,
+  which the harness asserts. 4791 is the RoCEv2 port; the far NIC appears to keep those.
+  Not looked into further. The reflector passed on 55,936 datagrams of that series' 56,192.
+- The benchmark's other modes still hold: recv passes (64 frames, checksums right, open with
+  OpenSSL); gather 16 1280 send peaks at 6.45-6.47 M packets/s, 6,988 cycles a packet with
+  1 thread and 32 in flight (about 7,050 before).
+
+Not checked: a subscriber that is really elsewhere. The clients stay on the card and the far
+machine only reflects, so acknowledgements never cross the wire, and the frames still come
+from 10.200.0.51:4443 and a made-up MAC that nothing answers for: a real client could not
+reply to them. One far machine, one MAC, on the netdev's own network; no gateway, no IPv6,
+no subscriber on the host behind the card (the uplink rule does not reach it), no change of
+a MAC while the sender runs. The two rules sit in the eswitch's root table beside the
+card's bridge; what they do to other traffic with that source MAC was not asked, as nothing
+else has it. Which connection the withheld datagram belonged to, near or far, was not
+recorded. Arm time per copy with far copies was 60-70 us for 64 and 256 connections, as in
+quic-arm-cost-2026-12-15.txt, once 100 us; not repeated.
+
+Later the same day the clients ran on winterfell02 and acknowledged over the wire; the frames now bear
+the netdev's MAC and the eswitch rules go by send queue: see quic-remote-2026-12-15.txt.

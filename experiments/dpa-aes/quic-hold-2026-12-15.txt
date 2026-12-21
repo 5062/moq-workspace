@@ -1,0 +1,57 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0; clients on winterfell02, 10.200.0.4.
+Can the stack itself keep its own packets behind the sender's, connection by connection,
+and can it take a first burst that arrives out of order without calling packets lost?
+quic-remote-2026-12-15.txt left both open: the harness held every server until the whole
+burst was out, and 2 remote runs in 42 still had a server call delivered packets lost.
+
+What changed
+- Quinn fork (deps/quinn-dpa-offload): after offload_stream a connection's poll_transmit
+  gives nothing until the application calls offload_sent, which also restamps the packets
+  not yet acknowledged as sent then. The fork's offload test covers the hold; its 314
+  tests pass.
+- Sender (mmo_bench quic): prints "out N" when connection N's lap has left the card.
+- Harness: calls offload_sent for a connection when it reads its "out N"; the servers run
+  while the sender sends. Their packet threshold for loss is 128 instead of 3 (an existing
+  Quinn setting), so only time calls a packet lost. New option "reorder": in process, a
+  connection's first 8 datagrams come after its 20th with the client's acknowledgement in
+  between. The stack is now asked for a packet only after something happened, as an event
+  loop would, because every call counts as Arm time.
+
+$ quic-open/target/release/quic-open 127.0.0.1 conns=4 reorder soft
+$ ./quic-open.sh enp3s0f0s0 18 256 "" remote                                        (on the card)
+$ quic-open/target/release/quic-open 10.200.0.4 conns=256 client 10.200.0.1         (on winterfell02)
+
+Findings
+- "reorder" with Quinn's threshold of 3: every server calls 8 packets lost and resends 7
+  frames. With 128: none, in 20 runs of 1 to 9 connections here and one of 64 on the card.
+- Clients on winterfell02, 50 runs of 4 to 256 connections (6 with a datagram withheld):
+  all pass. In 6 of them one or two clients got their first burst out of order, as before
+  (35-74 10-30 32-34 76-...; 11-18 20-74 10 76-...; 23 26-41 10-13 42-44 14-22 24-25
+  45-...), and no server called a packet lost for it. A withheld datagram is still found
+  and resent, once, also in a run that had a reordered burst as well.
+- A server's own packet does reach a client among a reordered burst's late datagrams now
+  (1 seen on five clients), since its connection is free once the burst has left the card.
+  It does no harm with the wider threshold.
+- On the card with the clients in the harness, 4, 64 and 256 connections and a withheld
+  datagram pass, twice, and 4 and 64 with the reflector. A reflector that had stopped (it
+  gives up after 60 s) showed the stack resending a whole object that never arrived: 64
+  lost, 54 frames of its own, all read.
+- Arm time in the servers' stacks per copy, clients on winterfell02: 74-80 us at 64
+  connections and 92-94 us at 256, where the single wait gave 51-61 us. Sending is 12-15 us
+  (was 3-4) and acknowledgements and timers 35-46 us (24-26). My reading, not measured
+  apart: a server now takes each acknowledgement as it comes during the burst and is asked
+  for a packet after each, where they used to queue up and be taken together afterwards.
+  On the card with clients in the harness: 59-68 us offloaded, 144-146 us when the stack
+  sends itself (64 connections).
+- The round trips the servers measure are long, 18 ms on connection 45 of 64 and 78 ms on
+  112 of 256, and this note first put that down to the wait in the sender's ring. That was
+  wrong: quic-rings-2026-12-15.txt shows them as long before the first object and with a
+  twelfth of the wait. They come from the handshakes with this harness's clients.
+
+Not checked: loss by the time threshold alone when the measured round trip is the path's
+own (it is inflated here, which makes the timer lenient); a round trip measured from when
+a packet left; a sender that stalls (the connection then says nothing, not even a close);
+the threshold of 128 on a stack with traffic of its own beyond repairs. The cause of the
+reordering is still on the far side and not looked at. One client machine, one subnet.
+
+The sender can now use several threads: see quic-rings-2026-12-15.txt.

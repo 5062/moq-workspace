@@ -1,0 +1,19 @@
+[package]
+name = "quic-open"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The receiver is quinn-proto from crates.io: it has to be unmodified. The sender's stack is
+# the workspace's fork, from the worktree that has Connection::offload_stream.
+[dependencies]
+bytes = "1"
+quinn-proto = "0.11"
+server_proto = { package = "quinn-proto", path = "../../../deps/quinn-dpa-offload/quinn-proto" }
+rcgen = "0.13"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+# The fork's tracing facade, as the workspace's .cargo/patches.toml resolves it.
+[patch.crates-io]
+quic-trace = { path = "../../../moq-trace/crates/quic-trace" }

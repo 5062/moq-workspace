@@ -1,0 +1,64 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0; clients on winterfell02, 10.200.0.4.
+One DPA thread sends about 182,000 packets/s, so the last of 256 connections waited 90 ms
+for its copy of a 64-packet object (quic-fanout-2026-12-15.txt). Does a ring and a thread
+of their own for groups of connections cut that, with every packet still accepted?
+
+The DPA code did not change: a thread already had its own queues, slots and frame headers.
+mmo_bench now starts "quic=N" such threads, feeds connection i's copies to ring i mod N (always
+the same, so a connection's packets keep their order), installs the eswitch rules for each
+thread's send queue, and checks each ring's last lap against OpenSSL. The harness is as in
+quic-hold-2026-12-15.txt; it now also prints the round trips its servers have measured.
+
+$ ./quic-open.sh enp3s0f0s0 18 256 "" remote 12                                     (on the card)
+$ quic-open/target/release/quic-open 10.200.0.4 conns=256 client 10.200.0.1         (on winterfell02)
+
+Clients on winterfell02; time from the sender's first ring entry to its last packet out,
+second and third object:
+ threads    64 connections    256 connections
+  1         22.5-22.7 ms      90.0-90.4 ms
+  4          6.0- 6.1 ms      23.1 ms
+  8          3.2- 3.4 ms      12.3-12.9 ms
+ 12          2.4- 2.9 ms       8.7-10.0 ms
+ 16                             7.4- 8.9 ms
+ 24                             8.3- 8.5 ms
+4 connections on 4 threads 0.42-0.54 ms (1.41 on one), 16 on 16 0.92-1.13 ms (5.6).
+
+Findings
+- 29 runs with 4 to 24 threads and 4 to 256 connections, 4 of them with a datagram
+  withheld, and 5 more on one thread: in all of them every client read every object, every
+  server saw it acknowledged, and a server found a packet lost exactly when one was withheld.
+  Neither the far NIC nor its sockets dropped anything (rx_out_of_buffer, RcvbufErrors
+  unchanged).
+- 256 connections are out in 9 ms on 12 threads, a tenth of the 90 ms. No gain past 12 to
+  16 threads: 16,384 packets in 7.4-8.9 ms is 1.8-2.2 M packets/s, 145,000 a thread at 12
+  where one alone does 182,000. What holds it there was not separated: the one Arm thread
+  that feeds every ring from text lines, or threads that share a core beyond 12. The
+  engine has room (6.3 M packets/s, mmo-batch-2026-12-15.txt).
+- The first object takes 30.6-31.7 ms at 256 connections and 7.7-9.4 ms at 64 whatever
+  the threads: the sender makes each connection's key object when its first line comes,
+  about 120 us each by the difference (not timed apart). One thread hid it.
+- Arm time in the servers' stacks per copy: 70-75 us at 256 connections on 8 to 16
+  threads (91 us on one), 64-69 us at 64 on 12.
+- A first burst out of order at the far end, as before, in 6 of the runs, with more
+  clients at once when more threads start together (6 clients at 12 threads, 13 datagrams
+  at 24); no server called a packet lost for it.
+- The round trips the servers hold are not the ring's doing. Before the first object they
+  are already 151 ms median and 249 ms longest at 256 connections, 33 and 57 ms at 64,
+  2.5 and 3.2 ms at 4, and each object takes about a tenth off (136, 121, 108 ms): the
+  handshakes with this harness's clients, one thread for all of them, set them, and an
+  object gives a server about one sample. They are the same on 1 and on 12 threads. So
+  the loss timer here is far more lenient than the path's own round trip would make it.
+- On the card with the clients in the harness: 16 connections in 5.6, 2.9-3.0, 1.5-1.6 and
+  0.9-1.0 ms on 1, 2, 4 and 8 threads; 64 connections pass on 4, 8 and 12. 256 on more than
+  one thread fail there: all clients share one socket and one flow, and the netdev's
+  receive ring overflowed (rx_out_of_buffer +10,244 in a run). The stacks resent, the
+  window shrank, and the harness stops at that.
+
+Not checked: the benchmark's sweeps after this change (its recv mode passes; the send and
+in-place sweeps were not rerun, and only quic branches changed). A feeder that keeps up
+with more than 12 threads. Key objects made ahead of the first object. A relay's object of
+15 packets to 400 subscribers: by proportion about 3.4 ms on 12 threads against 33 ms on
+one, not run. A round trip measured on the path itself, and loss detection under it.
+Connections that join or leave; a ring's connections are fixed by index. One client machine.
+
+An object can now be any length up to 64 frames: see quic-sizes-2026-12-15.txt.

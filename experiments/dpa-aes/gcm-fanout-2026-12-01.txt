@@ -1,0 +1,24 @@
+sessions: 16384 created, 98.2 us each (max 357.0 us); free+create 161.8 us
+in-place                 1       4.86       46.7          205.7      100
+in-place                16       4.89       46.9          204.6      100
+in-place                64       4.78       45.9          209.2      100
+in-place               256       4.86       46.7          205.7      100
+in-place              1024       4.86       46.6          205.8      100
+in-place              4096       4.88       46.9          204.8      100
+in-place             16384       4.71       45.2          212.3      100
+
+second PF at the same time:
+sessions: 16384 created, 98.6 us each (max 351.3 us); free+create 165.9 us
+in-place                 1       4.86       46.7          205.6      100
+in-place                16       4.89       47.0          204.4      100
+in-place                64       4.78       45.9          209.2      100
+in-place               256       4.86       46.7          205.6      100
+in-place              1024       4.86       46.6          205.9      100
+in-place              4096       4.88       46.9          204.8      100
+in-place             16384       4.69       45.1          213.1      100
+
+Two instances at once (lcores 11 and 12, PFs 0000:03:00.0 and 0000:03:00.1),
+in-place layout, 4096 ops in flight, 15 packets x 1200 B per copy, 21 B AAD.
+Out-of-place: in-flight 1-4 correct (0.47-1.58 Mseals/s, latency-bound); 16 or more
+gives correct ciphertext with wrong tags (AAD staged in the shared source's
+headroom); a shared source without headroom never completes an op.

@@ -1,0 +1,52 @@
+BlueField-3 Arm side (16 Cortex-A78AE), firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0, card otherwise idle.
+What do the Arm cores still spend per copy once the DPA sends the packets?
+quic-fanout-2026-12-15.txt left that untimed. The harness (quic-open/, release build) now
+adds up the time its servers' stacks (the Quinn fork's quinn-proto) spend inside their calls
+while three objects go to N connections, and runs the same thing a second way: "stack",
+where nothing is handed over and each server sends the object itself, packets passed to the
+client in memory. A copy here is one 76,288-byte object to one connection, 64 packets.
+
+$ ./quic-open.sh enp3s0f0s0 18 64                                   (the DPA sends)
+$ quic-open/target/release/quic-open 10.200.0.1 conns=64 stack      (Quinn sends)
+
+ us per copy, mean over a run's copies;       Quinn sends    the DPA sends
+ three runs of 64 connections, one of 256
+ writing the stream (open, write, finish)       10.8-11.5        15.6-19.4
+ reserving the packets (offload_stream)                 -        11.0-11.6
+ sending (poll_transmit)                          112-124          2.8-3.3
+ acknowledgements and timers                    27.1-30.1        32.8-39.9
+ writing the 64 ring entries                            -              3.1
+ in all                                           152-166            65-76
+ per packet                                       2.4-2.6          1.0-1.2
+
+Findings
+- Handing the first transmission to the DPA takes the stack's time per copy from 152-166 us
+  to 65-76 us, a little under half. What goes is building and sealing the packets, 112-124
+  us (1.8-1.9 us a packet). What comes instead is 11 us to reserve the packets, 3 us of
+  poll_transmit finding little to send, and 3 us to write the ring.
+- A ring entry costs the Arm side 48-49 ns, measured in the sender around the 64-byte write
+  and the move of the tail, clock reads included (71-74 ns for a run's first object).
+- What is left is mostly not sending: acknowledgements and timers, 33-40 us, and writing
+  the stream, 16-19 us, which copies the object into each connection's send buffer so that
+  the stack can retransmit it. Those two are now three quarters of the stack's time.
+- All ten runs pass (five each way: 4, 64, 64, 64, 256 connections), no datagram withheld.
+  With 4 connections the means are 164 us and 82 us, over 12 copies each.
+
+Against the relay's own numbers (docs/proposals/2026-11-29-...: about 170 us of worker CPU
+per copy of a 16 KiB object, 15 packets, of which frame encode about 19 us, packet encrypt
+about 22 us, other transmit packet time about 25 us, ACK processing about 18 us): the three
+transmit terms are 66 us, and reserving and ring at the rate above are about 4 us for 15
+packets. If all three go, a copy costs about 110 us, a third less. That is arithmetic on two
+different measurements, not a measurement of the relay; it agrees with the "roughly 30%
+ceiling" in docs/proposals/2026-12-10-....
+
+Not checked: the relay. The harness is one thread driving quinn-proto directly, with no MoQ
+layer, no quinn runtime, no UDP socket or DPDK on the servers' side in either mode, and
+ring's AES-GCM where the relay has aws-lc. "Acknowledgements and timers" includes a
+handle_timeout every 2 ms from the harness's loop, so part of it is the harness's polling.
+In the DPA runs the sender's Arm process and the harness's reader thread spin on other
+cores; writing the stream is 5-8 us dearer there than when Quinn sends, and nothing here
+says why. The harness asks for one packet per poll_transmit and allocates a buffer each
+time, which the relay does not. The text line to the sender and its parsing are not counted:
+a relay would write the ring directly, and that write is what was timed. Times are
+Instant::now() around calls, summed; no pinning, no repeat beyond the runs listed.

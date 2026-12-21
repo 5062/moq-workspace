@@ -1,0 +1,92 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0 (0000:03:00.0), card otherwise idle.
+Can one DPA thread send the same object to several QUIC connections from one copy of the
+data? In quic-ring-2026-12-15.txt the ring served one connection. Now each 64-byte ring
+entry describes a packet of whichever connection it is for: packet number, short header
+with that connection's ID, IV, key object, the 8-byte STREAM frame header (the stream ID
+differs by connection) and the index of the connection's header-protection key. The engine
+seals each packet from two places: header and frame header out of the ring slot, the 1,192
+data bytes out of the shared frame, which is in Arm memory once. The Arm side fills the
+ring lap after lap, a connection per lap, as slots come free; it does not wait for one
+connection to finish before the next.
+
+The harness (quic-open/) runs N clients (quinn-proto 0.11 from crates.io) against N servers
+(the Quinn fork), one connection each, and three times has every server write the same
+76,288-byte object and reserve its 64 packets with Connection::offload_stream. Connection 0
+has had a stream before, so its stream IDs differ from the others'; the last connection's
+client updates the keys before the second object.
+
+$ ./quic-open.sh enp3s0f0s0 18 4 130       (4 connections; the 130th datagram is withheld)
+object 0: each of 4 servers recorded 64 packets as sent without building them
+  sent 256 packets in 4 laps of the ring, out 1362 us after it had the first; the last lap checks against OpenSSL
+  connection 0: stream 7, packets 10 to 74, key phase 0; 64 datagrams; the application read 76288 bytes of server unidirectional stream 1, to the end, all as sent; the server: all acknowledged, 0 lost, 0 STREAM frames of its own, round trip 2.63ms
+  connection 1: stream 3, packets 10 to 73, key phase 0; 64 datagrams; the application read 76288 bytes of server unidirectional stream 0, to the end, all as sent; the server: all acknowledged, 0 lost, 0 STREAM frames of its own, round trip 2.86ms
+  connection 2: stream 3, packets 9 to 73, key phase 0; 64 datagrams, one withheld; the application read 76288 bytes of server unidirectional stream 0, to the end, all as sent; the server: all acknowledged, 1 lost, 1 STREAM frames of its own, round trip 2.84ms
+  connection 3: stream 3, packets 9 to 73, key phase 0; 64 datagrams; the application read 76288 bytes of server unidirectional stream 0, to the end, all as sent; the server: all acknowledged, 0 lost, 0 STREAM frames of its own, round trip 3.43ms
+object 1: each of 4 servers recorded 64 packets as sent without building them
+  sent 256 packets in 4 laps of the ring, out 1364 us after it had the first; the last lap checks against OpenSSL
+  connection 0: stream 11, packets 75 to 139, key phase 0; 64 datagrams; ... 0 lost, 0 STREAM frames of its own, round trip 2.62ms
+  connection 1: stream 7, packets 74 to 138, key phase 0; 64 datagrams; ... 0 lost, 0 STREAM frames of its own, round trip 3.07ms
+  connection 2: stream 7, packets 75 to 139, key phase 1 with new keys; 64 datagrams; ... 0 lost, 0 STREAM frames of its own, round trip 3.29ms
+  connection 3: stream 7, packets 74 to 138, key phase 0; 64 datagrams; ... 0 lost, 0 STREAM frames of its own, round trip 4.05ms
+object 2: each of 4 servers recorded 64 packets as sent without building them
+  sent 256 packets in 4 laps of the ring, out 1359 us after it had the first; the last lap checks against OpenSSL
+  connection 0: stream 15, packets 140 to 204, key phase 0; 64 datagrams; ... 0 lost, 0 STREAM frames of its own, round trip 2.68ms
+  connection 1: stream 11, packets 139 to 203, key phase 0; 64 datagrams; ... 0 lost, 0 STREAM frames of its own, round trip 3.30ms
+  connection 2: stream 11, packets 140 to 204, key phase 1; 64 datagrams; ... 0 lost, 0 STREAM frames of its own, round trip 3.74ms
+  connection 3: stream 11, packets 139 to 203, key phase 1 with new keys; 64 datagrams; ... 0 lost, 0 STREAM frames of its own, round trip 4.64ms
+("..." stands for "the application read 76288 bytes of <stream>, to the end, all as sent; the server: all acknowledged".)
+
+ connections  packets per object  out after the ring had the first  runs  with one datagram withheld
+           1                  64                        339-349 us     2                           1
+           4                 256                      1.35-1.47 ms    29                           7
+          16               1,024                      5.43-5.46 ms     2                           1
+          64               4,096                       21.7-21.8 ms    4                           3
+         256              16,384                       86.6-87.1 ms    2                           1
+
+Findings
+- 39 of 39 runs on the card pass in the final form: every client's application reads every
+  object whole, every server sees it acknowledged having built none of its packets, and in
+  the 13 runs with a datagram withheld that one server counts one lost packet and resends
+  one STREAM frame itself. The kernel dropped nothing at the receiving socket in any of them.
+- The time is flat per packet: 5.3 us from 1 connection to 256, which is 188,000 packets/s
+  or 1.8 Gbit/s of payload on one DPA thread with 8 seals in flight. Nothing here was tuned.
+- The data is read from one place by every connection's seals, with different keys, back to
+  back, and every packet opens. mmo-fanout-2026-12-15.txt found that requests reading the
+  same source run one after another; here each of the 64 frames is a source of its own
+  and the thread has at most 8 in flight, so no two outstanding seals share one.
+- Different stream IDs and different key phases at the same moment both work: the frame
+  header and the key travel with the packet, not with the sender.
+- Before the receiving socket got a larger buffer, 2 of 29 runs lost datagrams there: 34
+  and 160 of 768, and in the run that was counted the kernel's UdpRcvbufErrors rose by the
+  same 160. The card caps an unprivileged socket at 212,992 bytes, about 90 of these
+  packets, so the harness now runs with CAP_NET_ADMIN and forces 32 MB. In the first of
+  those runs the servers resent what was missing and every object arrived whole; the second
+  stopped at the harness's own check that a whole object fits the congestion window.
+- With the software sender, 100 of 100 local runs pass with 1, 4 and 9 connections, 80 of
+  them with a datagram withheld, and one run with 32.
+- By hand: two connections' lines to a sender left idle 30 s; the last lap checks against
+  OpenSSL.
+- The benchmark's other modes: recv passes. Send sweep: 6.45-6.48 M packets/s at 32 threads
+  and 32 in flight (6.47 M in mmo-send-2026-12-15.txt). One thread with 32 in flight costs
+  7,040-7,104 cycles a packet in four runs, against 6,681 before this step and 6,644
+  originally: the two per-connection branches in the shared loop cost about 6% there.
+  Marking them unlikely changed nothing (7,068), so that was taken out again.
+
+Not checked: what quic-ring-2026-12-15.txt lists, except the single connection. Every
+connection here ends at the same address and port on the card itself, and is told apart by
+connection ID: the Ethernet, IP and UDP headers are still one template per ring slot, so
+real subscribers at different addresses need those in the ring entry too. One DPA thread
+serves the connections in turn, so the last of 256 waits 87 ms; spreading laps over threads
+is untested. An object is exactly 64 packets, and a new object cannot enter until the last
+lap of the old one is out, because the shared frames hold one object. Connections are fixed
+when the sender starts. All servers reserve before the first packet leaves, so the later
+connections' round-trip estimates include their wait in the queue (2.6 to 4.6 ms across 4
+connections above; up to about 100 ms across 64). What the Arm side spends per copy -
+offload_stream's bookkeeping, a line of text, 64 bytes into the ring - was not timed, and
+that is the number the whole design is for. Losses were one datagram per run.
+
+Later the same day the Arm time per copy was measured: see quic-arm-cost-2026-12-15.txt.
+And each copy got its own destination, half of them on another machine: see quic-address-2026-12-15.txt.
+
+Several DPA threads, a ring each, now send: 256 connections are out in 9 ms on 12 threads.
+See quic-rings-2026-12-15.txt.

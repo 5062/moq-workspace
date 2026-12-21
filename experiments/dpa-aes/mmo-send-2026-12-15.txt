@@ -1,0 +1,85 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0 (0000:03:00.0), card otherwise idle.
+The whole first-transmission path on DPA threads, no Arm work per packet: seal on the engine
+(own 16 B AAD + shared 1,200 B payload, as "gather 16 1280" in mmo-fanout-2026-12-15.txt),
+header protection with a table AES block on the DPA, then a 1,274 B UDP/IPv4 frame on the
+thread's own send queue: 58 B of headers from DPA memory, ciphertext | tag from the engine's
+output in Arm memory. A transmit rule counts and drops the frames, so none reaches a port;
+the receiver check further down delivers 64 of them instead.
+Every configuration checks one ring of ciphertexts, tags and protected headers against OpenSSL.
+The Mseals/s column is packets sent per second here.
+
+$ ~/moq-caps/setpriv --inh-caps +net_raw --ambient-caps +net_raw -- build/mmo_bench mlx5_0 gather 16 1280 send
+DPA clock 1.862 GHz; 64 threads, the first 12 on a core each; 1200 B payload, gather, 16 shared copies 1280 B apart, header protection and send
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1         1      1      0.14     1.4      0.15         7031        10500        5639
+      2         1      1      0.28     2.7      0.29         7167        10634        5711
+      4         1      1      0.55     5.3      0.58         7214        10735        5765
+      8         1      1      1.10    10.5      1.15         7297        10797        5798
+     16         1      1      2.04    19.6      2.16         7849        11412        6129
+     32         1      1      3.86    37.1      4.06         8281        12156        6528
+     64         1      1      5.91    56.7      6.21        10834        14296        7677
+      1         8      1      0.24     2.3      0.25        33431         7496        4025
+      2         8      1      0.49     4.7      0.51        32662         7317        3929
+      4         8      1      0.98     9.4      1.02        32712         7314        3928
+      8         8      1      1.88    18.1      2.02        34010         7376        3961
+     16         8      1      3.66    35.1      3.85        34985         7742        4157
+     32         8      1      6.39    61.3      6.69        40073         8159        4382
+     64         8      1      6.15    59.0      6.43        83249        11838        6357
+      1        32      1      0.27     2.6      0.28       118485         6644        3568
+      2        32      1      0.55     5.3      0.57       116476         6529        3506
+      4        32      1      1.09    10.5      1.14       116954         6528        3506
+      8        32      1      2.18    20.9      2.28       117690         6539        3511
+     16        32      1      4.24    40.7      4.46       120891         6675        3585
+     32        32      1      6.47    62.1      6.76       158301         7110        3818
+     64        32      1      6.15    59.0      6.38       333047        12571        6751
+     32        32     16      6.38    61.3      6.67       160483         7778        4177
+     32        32     64      6.47    62.1      6.76       158313         7100        3813
+     32        32    256      6.47    62.1      6.76       158373         7100        3813
+     32        32   1024      6.47    62.1      6.76       158368         7101        3813
+     32        32   4096      6.47    62.1      6.76       158240         7108        3817
+     32        32  16384      4.32    41.5      4.56       236850        13061        7014
+every checked output starts with its AAD
+the transmit rule dropped 106208092 frames, 1274.0 B each: all that were sent
+
+Port p0's tx_packets_phy went from 1774309422 to 1774309423 across this run.
+
+- It works end to end: 6.5 M packets/s (62 Gbit/s) at 32 threads, against 7.2 M for the
+  seals alone. Send completions come back clean with one data segment in DPA memory and one
+  in Arm memory, and the drop rule counted every frame at 1,274 B.
+- A DPA thread spends about 6,500 cycles (3.5 us) per packet, so one thread sends 0.27 M
+  packets/s and it takes 32 of them to approach the engine's ceiling.
+- Most of that is the AES block for header protection. One thread, 32 in flight, cycles per
+  packet with parts left out (temporary builds):
+      everything                              6,525
+      mask without reading the ciphertext     6,441
+      ciphertext read, no AES                 1,827   (8 threads then reach 6.9 M packets/s)
+      neither                                 1,397
+  So the table AES block costs about 4,700 cycles on a DPA hart, reading 16 ciphertext bytes
+  through the window about 400, and the seal request plus the send about 1,400.
+- With 16,384 keys in rotation the rate falls to 4.3-5.4 M packets/s (two runs); up to 4,096
+  keys it does not move. The header-protection round keys are 176 B per key.
+
+Receiver check, one ring of 64 frames from one thread:
+
+$ ~/moq-caps/setpriv --inh-caps +net_raw,+sys_rawio,+net_admin --ambient-caps +net_raw,+sys_rawio,+net_admin -- \
+      build/mmo_bench mlx5_0 gather 16 1280 recv enp3s0f0s0 18
+64 frames arrived on enp3s0f0s0 with right IPv4 and UDP checksums, and each opens with OpenSSL once
+header protection is off; the kernel gave 64 of them to a UDP socket
+
+- The receiver is the card's own sub-function netdev (10.200.0.1). An eswitch rule that
+  matches only the test's source MAC forwards the frames to its representor (mlx5_0 port 18),
+  as FlexIO's packet_processor sample steers its traffic (where the frames go without such
+  a rule was not tried). Port p0's tx_packets_phy stayed at 1774309492 across the run,
+  the netdev's receive count rose by 65 and the kernel's UdpInDatagrams by 64.
+- Each frame is read whole from a packet socket. The program recomputes the IPv4 and UDP
+  checksums the NIC filled in, removes header protection, takes the IV from the header and
+  opens the packet with OpenSSL: tag, payload and packet number are right for all 64.
+- With the receiver given the wrong key (temporary build) it stops at "frame 0: does not open".
+
+Not checked: the frames crossed the card's eswitch, not a cable, and the receiver is this
+program, not a QUIC stack. The 16 B header is the benchmark's stand-in AAD treated as a
+short header with a 4 B packet number, not a real QUIC header. Only 64 frames from one
+thread were received; the frames of the timed runs are counted and dropped unread. Every
+send asks for its own completion.
+The seal-only numbers in mmo-bench and mmo-fanout were taken before the send step was added
+to the loop; their peaks are unchanged, one-thread rates are up to 14% lower with it.

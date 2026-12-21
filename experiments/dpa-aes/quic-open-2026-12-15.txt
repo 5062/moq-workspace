@@ -1,0 +1,44 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0 (0000:03:00.0), card otherwise idle.
+Does an unmodified QUIC stack accept packets that DPA threads build? quic-open/ runs a
+quinn-proto 0.11 client and server (crates.io, not the workspace's fork) through a handshake
+in one process, datagrams passed in memory. It then gives the server's 1-RTT send key, IV and
+header-protection key, the client's connection ID and a first packet number to
+"mmo_bench ... quic". One DPA thread sends 64 packets as in mmo-send-2026-12-15.txt: seal on
+the engine, header protection on the DPA, a UDP/IPv4 frame on its own send queue, no Arm
+work per packet. Each packet is a real short header (flags | 11 B connection ID | 4 B packet
+number) and one STREAM frame of stream 3, 1,192 B of data at its own offset, FIN on the last.
+The frames go through the eswitch to the card's own sub-function netdev, where the client
+holds a UDP socket, and reach the client's endpoint like any other datagram.
+
+$ ./quic-open.sh
+handshake done in memory: 10.200.0.1:4443 knows its server as 10.200.0.51:4443, connection ID e67def4284ced110d9504b
+DPA clock 1.862 GHz; 64 threads, the first 12 on a core each; 1200 B payload, gather, 64 shared copies 1280 B apart, header protection and send
+sent 64 packets, numbers 1000 to 1063: stream 3, 76288 bytes
+64 datagrams arrived on 10.200.0.1:4443; the client took 64 STREAM frames and its application read 76288 bytes of stream server unidirectional stream 0, to the end, all as sent
+the server, given the client's acknowledgement: detected an error with protocol compliance that was not covered by more specific error codes: unsent packet acked
+
+- The client accepts all of it: 4 of 4 runs, each with fresh keys and a fresh connection ID.
+  It removes header protection, opens the 64 packets, takes 64 STREAM frames and hands its
+  application the 76,288 bytes in order and finished. mmo_bench also checks every ciphertext,
+  tag and protected header against OpenSSL before the frames count as sent.
+- Control: with the sender given a different seal key (temporary wrapper), 64 datagrams
+  arrive, the client takes 0 STREAM frames and the application reads nothing.
+- The server does not survive the client's ACK. It never sent packets 1000-1063, so
+  quinn-proto closes the connection with PROTOCOL_VIOLATION, "unsent packet acked". Offloaded
+  sends therefore need the stack to reserve their packet numbers before the DPA uses them,
+  and to learn what they carried; that is the next step, in the Quinn fork.
+- The packet-number gap is harmless to the receiver: the server's own packets ended well
+  below 1000 and the client took 1000 onwards without complaint.
+- The benchmark's other modes still pass after the DPA loop gained the header branch. recv:
+  64 frames open with OpenSSL. send sweep: 6.41 M packets/s at 32 threads and 32 in flight
+  against 6.47 M before; one thread 6,775 cycles per packet against 6,644.
+
+Not checked: the handshake never touched the wire, so the server is not a separate machine
+and its address, 10.200.0.51, is one nothing owns. The frames crossed the card's eswitch to
+its own netdev, not a cable. The receiver is quinn-proto driven by a small loop, not the
+quinn crate on a Tokio runtime. One connection, one thread, one stream, 8 requests in
+flight; nothing here is timed. The client was configured with 11 B connection IDs because
+the sender's header is fixed at 16 B; Quinn's default is 8. AES-128-GCM only, no key update.
+
+Later the same day quic-open and "mmo_bench ... quic" changed (the server is the fork, packet numbers
+come from it on stdin): see quic-offload-2026-12-15.txt. The above describes them before that.

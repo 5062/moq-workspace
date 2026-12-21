@@ -1,0 +1,67 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0 (0000:03:00.0), card otherwise idle.
+Can the DPA sender stay up and take packets as the stack reserves them? In
+quic-offload-2026-12-15.txt it was one process per stream, started by a call into the DPA,
+and the stack's round-trip estimate was 200-270 ms on a path with no wire. Now
+"mmo_bench ... quic" starts its DPA thread once. The thread watches a ring in Arm memory
+through its FlexIO window: a tail the Arm side moves, and in every ring slot a 48-byte
+description of the packet in it (packet number, short header, IV, key-object ID). It seals,
+header-protects and sends what appears, and writes back how far it has got. Nothing on the
+path of a packet is a FlexIO call. The harness (quic-open/) writes three streams on one
+connection, one after another, each reserved with Connection::offload_stream and passed to
+the sender as a line on a pipe; the sender puts the line in the ring.
+
+$ ./quic-open.sh enp3s0f0s0 18 1
+stream 3: the server recorded 64 packets as sent without building them, numbers 9 to 73 with one skipped on purpose, key phase 0
+  sent 64 packets, numbers 9 to 73: stream 3, key phase 0, 76288 bytes, out 338 us after the ring had them
+  64 datagrams arrived, one withheld from the client; the client's application read 76288 bytes of server unidirectional stream 0, to the end, all as sent
+  the server, given the client's acknowledgements: the whole stream is acknowledged; it counts 1 packets lost and built 1 STREAM frames itself; its round-trip estimate is 2.326096ms
+stream 7: the server recorded 64 packets as sent without building them, numbers 75 to 139 with one skipped on purpose, key phase 1: new keys
+  sent 64 packets, numbers 75 to 139: stream 7, key phase 1, 76288 bytes, out 318 us after the ring had them
+  64 datagrams arrived; the client's application read 76288 bytes of server unidirectional stream 1, to the end, all as sent
+  the server, given the client's acknowledgements: the whole stream is acknowledged; it counts 0 packets lost and built 0 STREAM frames itself; its round-trip estimate is 2.392904ms
+stream 11: the server recorded 64 packets as sent without building them, numbers 140 to 204 with one skipped on purpose, key phase 1
+  sent 64 packets, numbers 140 to 204: stream 11, key phase 1, 76288 bytes, out 318 us after the ring had them
+  64 datagrams arrived; the client's application read 76288 bytes of server unidirectional stream 2, to the end, all as sent
+  the server, given the client's acknowledgements: the whole stream is acknowledged; it counts 0 packets lost and built 0 STREAM frames itself; its round-trip estimate is 2.420322ms
+
+Findings
+- One sender, three streams, 19 of 19 runs on the card: 6 with nothing withheld and 13 with
+  one of the 192 datagrams withheld (1, 30, 64, 65, 100, 128, 129, 170, 192; four of them
+  twice). Every stream is read whole by the client and acknowledged to the server, and a
+  withheld datagram costs the server one lost packet and one STREAM frame of its own.
+- A stream's 64 packets are sent and their send completions seen 318-371 us after the tail
+  moved: about 5 us a packet for one thread with 8 seals in flight. The server's round-trip
+  estimate is 2.3-3.0 ms where it was 200-270 ms (about 5 ms after some of the losses).
+- The keys cannot be given to the sender once. Quinn updates a connection's keys at a
+  random point in its first 10 to 1,000 packets, and a peer may at any time. With the key
+  fixed at start, 8 of 120 local runs failed: the client dropped all 64 packets of the
+  stream after an update, and the server resent the whole stream itself. So every ring slot
+  names its key object and carries its IV and header, the hook reports each packet's key
+  phase, and the harness moves to the next keys when the phase flips (it also has the
+  client force one update before the second stream). Since then 300 of 300 local runs with
+  the software sender pass, 225 of them with a datagram withheld; in 6 the server had
+  updated on its own before the forced update reached it.
+- The sender left idle for 66 s after "ready", then given two objects 5 s apart under
+  different keys, sends both; each checks against OpenSSL.
+- When the sender sent nothing at all (a bug in the first build: the thread left its loop
+  at once), the server found all 64 packets lost and delivered the stream in software.
+- The benchmark's other modes after the change to the shared loop: recv passes; send sweep
+  6.41 M packets/s at 32 threads and 32 in flight (6.47 M in mmo-send-2026-12-15.txt), one
+  thread 6,681 cycles a packet (6,644). The first version read the mode flag through the
+  thread's record on every use and cost 7,088.
+- quinn-proto's own tests still pass (314).
+
+Not checked: what quic-offload-2026-12-15.txt lists, except the key update. One connection
+and one DPA thread. An object is exactly 64 packets and the next is not fed until the last
+is out, because ring slot i can only seal frame i of the shared payload. The thread spins
+while idle and so holds a DPA core; 66 s is the longest it was left. Keys reach the sender
+as hex on a pipe from a harness that derives them from the TLS key log, and that would miss
+two updates between two streams; in a relay the stack's crypto layer would write the ring.
+Packets reserved under old keys that arrive after the peer has discarded them (three probe
+timeouts after an update) are untested, as is an update the server starts while the client
+still holds the previous one. A replaced key's object is not destroyed until exit. That the
+window writes back only the cache lines the thread wrote, which the one-writer-per-line
+layout relies on, is observed, not documented.
+
+Later the same day the ring came to serve several connections with one object: see
+quic-fanout-2026-12-15.txt. The above describes sender and harness before that.

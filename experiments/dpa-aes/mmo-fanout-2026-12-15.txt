@@ -1,0 +1,278 @@
+BlueField-3 Arm side, firmware 32.49.1014, DOCA 3.4.0112, device mlx5_0 (0000:03:00.0), card otherwise idle.
+Fan-out sealing driven by DPA threads: where each request's AAD | payload comes from. Same
+packet as mmo-bench-2026-12-15.txt (16 B AAD | 1,200 B payload | 16 B tag), which has the
+in-place numbers. Every run checks one ring of outputs per configuration against OpenSSL.
+
+Rows with 32 requests in flight and one key, for each layout:
+
+$ build/mmo_bench mlx5_0 apart
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1        32      1      2.52    24.2      2.61        12690          668         360
+      2        32      1      4.92    47.2      5.19        13012          690         371
+      4        32      1      9.79    94.0     10.30        13072          720         388
+      8        32      1      9.81    94.2     10.16        26097         1236         666
+     16        32      1      9.77    93.8     10.12        52426         1408         758
+     32        32      1      9.74    93.5     10.07       105166         1733         933
+     64        32      1      9.60    92.2      9.95       213286         2020        1088
+
+$ build/mmo_bench mlx5_0 shared
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1        32      1      1.26    12.1      1.31        25417         1424         765
+      2        32      1      1.26    12.1      1.31        50805         2655        1426
+      4        32      1      1.26    12.1      1.30       101941         3276        1760
+      8        32      1      1.26    12.1      1.31       203239         3220        1730
+     16        32      1      1.30    12.5      1.34       393901         3237        1740
+     32        32      1      1.26    12.1      1.30       814163         3574        1920
+     64        32      1      1.26    12.1      1.30      1629413         3663        1968
+
+$ build/mmo_bench mlx5_0 gather
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1        32      1      1.26    12.1      1.30        25409         1425         767
+      2        32      1      1.26    12.1      1.30        50818         2691        1449
+      4        32      1      1.26    12.1      1.30       101662         3478        1872
+      8        32      1      1.26    12.1      1.30       203159         3287        1769
+     16        32      1      1.26    12.1      1.30       406194         3322        1788
+     32        32      1      1.25    12.0      1.30       818541         3708        1996
+     64        32      1      1.24    11.9      1.29      1647263         3825        2059
+
+$ build/mmo_bench mlx5_0 gather 2
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1        32      1      2.26    21.6      2.34        14190          796         428
+      2        32      1      2.48    23.8      2.58        25775         1432         769
+      4        32      1      2.48    23.8      2.58        51627         2575        1384
+      8        32      1      2.48    23.8      2.57       103307         3457        1858
+     16        32      1      2.47    23.8      2.57       206911         3617        1943
+     32        32      1      2.47    23.8      2.57       413906         4365        2345
+     64        32      1      2.40    23.0      2.48       854938         4294        2307
+
+$ build/mmo_bench mlx5_0 gather 8
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1        32      1      2.32    22.3      2.41        13786          773         415
+      2        32      1      4.38    42.1      4.65        14607          802         431
+      4        32      1      4.90    47.0      5.09        26120         1368         734
+      8        32      1      4.74    45.5      4.92        54040         2006        1077
+     16        32      1      4.58    44.0      4.76       111779         2279        1224
+     32        32      1      4.49    43.1      4.66       227932         2970        1595
+     64        32      1      4.01    38.5      4.16       510937         3176        1705
+
+$ build/mmo_bench mlx5_0 gather 16 1280
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1        32      1      2.32    22.3      2.40        13780          773         416
+      2        32      1      4.42    42.4      4.67        14475          795         428
+      4        32      1      7.21    69.2      7.52        17764          986         531
+      8        32      1      7.21    69.2      7.46        35517         1535         827
+     16        32      1      6.94    66.6      7.19        73785         1678         904
+     32        32      1      6.38    61.2      6.60       160526         2315        1247
+     64        32      1      5.54    53.2      5.74       369393         2799        1507
+
+Also run, on the build before the last fix: gather 16 4096 and gather 64 1280 peak at 7.3 and
+7.2 M seals/s; shared 64 4096 peaks at 9.7 M.
+
+- A separate destination costs nothing: apart reaches the in-place ceiling, 9.8 M seals/s.
+  The engine copies the AAD to the destination, so the output is header | ciphertext | tag.
+- Requests that read the same source buffer run one after another: 1.26 M seals/s (12.1 Gbit/s)
+  per distinct source, whatever the thread count, requests in flight or key count, through a
+  direct or an indirect key. Two sources give 2.5 M and eight give 4.9 M.
+- Sources can be packet-sized chunks laid back to back: 16 chunks 1,280 B apart do as well
+  as 16 on separate pages. A 16 KiB object is about 15 such chunks.
+- A different AAD per copy works: one indirect memory key per ring slot, created once from
+  the Arm side, joins the slot's own 16 B AAD (written by the DPA thread) to a shared payload.
+  No UMR request is involved, which is the path that stalls in the DOCA DPDK crypto driver
+  (gcm-fanout-2026-12-01.txt). Through these keys the engine tops out at 7.2-7.3 M seals/s
+  (69-70 Gbit/s), about three quarters of its in-place rate.
+- Not tested: pointing a slot's key at a new payload address. Here each slot's payload address
+  is fixed for the whole run, so a sender has to keep payloads in a fixed set of buffers.
+
+Full output of each run:
+
+$ build/mmo_bench mlx5_0 apart
+DPA clock 1.857 GHz; 64 threads, the first 12 on a core each; 1200 B payload, apart, 1 shared copy 4096 B apart
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1         1      1      0.42     4.0      0.43         2406         2498        1345
+      2         1      1      0.85     8.1      0.88         2360         2439        1313
+      4         1      1      1.68    16.2      1.75         2375         2443        1316
+      8         1      1      3.32    31.9      3.50         2410         2445        1316
+     16         1      1      6.34    60.9      6.80         2524         2496        1344
+     32         1      1      9.54    91.6     10.09         3353         2566        1381
+     64         1      1      9.44    90.6      9.84         6779         2665        1435
+      1         8      1      1.69    16.2      1.75         4735         1062         572
+      2         8      1      3.33    32.0      3.47         4801         1070         576
+      4         8      1      6.62    63.6      6.92         4831         1074         578
+      8         8      1      9.75    93.6     10.15         6563         1430         770
+     16         8      1      9.73    93.4     10.11        13156         1992        1072
+     32         8      1      9.72    93.3     10.08        26350         2011        1083
+     64         8      1      9.58    91.9      9.92        53457         2091        1126
+      1        32      1      2.52    24.2      2.61        12690          668         360
+      2        32      1      4.92    47.2      5.19        13012          690         371
+      4        32      1      9.79    94.0     10.30        13072          720         388
+      8        32      1      9.81    94.2     10.16        26097         1236         666
+     16        32      1      9.77    93.8     10.12        52426         1408         758
+     32        32      1      9.74    93.5     10.07       105166         1733         933
+     64        32      1      9.60    92.2      9.95       213286         2020        1088
+      8        32     16      9.81    94.1     10.16        26108         1236         666
+      8        32     64      9.80    94.1     10.16        26121         1240         668
+      8        32    256      9.81    94.2     10.16        26101         1240         668
+      8        32   1024      9.80    94.1     10.16        26124         1240         668
+      8        32   4096      9.81    94.2     10.16        26103         1241         668
+      8        32  16384      9.81    94.1     10.16        26106         1240         668
+every checked output starts with its AAD
+
+$ build/mmo_bench mlx5_0 shared
+DPA clock 1.861 GHz; 64 threads, the first 12 on a core each; 1200 B payload, shared, 1 shared copy 4096 B apart
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1         1      1      0.38     3.7      0.39         2626         2600        1397
+      2         1      1      0.77     7.3      0.80         2613         2530        1359
+      4         1      1      1.25    12.0      1.30         3199         2537        1363
+      8         1      1      1.25    12.0      1.31         6379         3167        1702
+     16         1      1      1.26    12.1      1.31        12724         3592        1930
+     32         1      1      1.26    12.1      1.31        25404         3578        1922
+     64         1      1      1.25    12.0      1.29        51385         3702        1989
+      1         8      1      1.17    11.2      1.22         6830         1522         818
+      2         8      1      1.22    11.7      1.27        13089         2290        1231
+      4         8      1      1.23    11.8      1.27        26108         2927        1573
+      8         8      1      1.26    12.1      1.31        50809         3281        1763
+     16         8      1      1.26    12.1      1.31       101619         3478        1869
+     32         8      1      1.26    12.1      1.31       203257         3496        1879
+     64         8      1      1.26    12.1      1.30       407361         3555        1910
+      1        32      1      1.26    12.1      1.31        25417         1424         765
+      2        32      1      1.26    12.1      1.31        50805         2655        1426
+      4        32      1      1.26    12.1      1.30       101941         3276        1760
+      8        32      1      1.26    12.1      1.31       203239         3220        1730
+     16        32      1      1.30    12.5      1.34       393901         3237        1740
+     32        32      1      1.26    12.1      1.30       814163         3574        1920
+     64        32      1      1.26    12.1      1.30      1629413         3663        1968
+     16        32     16      1.26    12.1      1.31       406506         3218        1729
+     16        32     64      1.26    12.1      1.31       406525         3297        1771
+     16        32    256      1.26    12.1      1.31       406950         3260        1752
+     16        32   1024      1.26    12.1      1.31       406699         3323        1785
+     16        32   4096      1.26    12.1      1.31       406606         3301        1773
+     16        32  16384      1.26    12.1      1.31       406449         3306        1776
+every checked output starts with its AAD
+
+$ build/mmo_bench mlx5_0 gather
+DPA clock 1.858 GHz; 64 threads, the first 12 on a core each; 1200 B payload, gather, 1 shared copy 4096 B apart
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1         1      1      0.37     3.6      0.38         2700         2613        1406
+      2         1      1      0.74     7.1      0.77         2713         2592        1395
+      4         1      1      1.24    11.9      1.29         3216         2607        1403
+      8         1      1      1.25    12.0      1.31         6383         3282        1767
+     16         1      1      1.26    12.1      1.31        12719         3718        2001
+     32         1      1      1.26    12.1      1.30        25418         3689        1986
+     64         1      1      1.26    12.1      1.30        50901         3739        2012
+      1         8      1      1.17    11.3      1.21         6826         1524         820
+      2         8      1      1.26    12.1      1.30        12719         2366        1273
+      4         8      1      1.26    12.1      1.31        25410         3371        1815
+      8         8      1      1.26    12.1      1.30        50809         3564        1918
+     16         8      1      1.26    12.1      1.30       101577         3595        1935
+     32         8      1      1.26    12.1      1.30       203357         3623        1950
+     64         8      1      1.26    12.1      1.30       406872         3658        1969
+      1        32      1      1.26    12.1      1.30        25409         1425         767
+      2        32      1      1.26    12.1      1.30        50818         2691        1449
+      4        32      1      1.26    12.1      1.30       101662         3478        1872
+      8        32      1      1.26    12.1      1.30       203159         3287        1769
+     16        32      1      1.26    12.1      1.30       406194         3322        1788
+     32        32      1      1.25    12.0      1.30       818541         3708        1996
+     64        32      1      1.24    11.9      1.29      1647263         3825        2059
+     16        32     16      1.23    11.9      1.28       414722         3408        1834
+     16        32     64      1.23    11.8      1.27       417759         3453        1858
+     16        32    256      1.26    12.1      1.30       406604         3371        1815
+     16        32   1024      1.26    12.1      1.30       406262         3430        1846
+     16        32   4096      1.26    12.1      1.30       406444         3415        1838
+     16        32  16384      1.26    12.1      1.30       407516         3385        1822
+every checked output starts with its AAD
+
+$ build/mmo_bench mlx5_0 gather 2
+DPA clock 1.861 GHz; 64 threads, the first 12 on a core each; 1200 B payload, gather, 2 shared copies 4096 B apart
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1         1      1      0.37     3.6      0.38         2700         2615        1405
+      2         1      1      0.74     7.1      0.77         2701         2594        1394
+      4         1      1      1.47    14.1      1.53         2725         2612        1404
+      8         1      1      2.40    23.1      2.49         3330         2642        1419
+     16         1      1      2.37    22.8      2.49         6738         3716        1997
+     32         1      1      2.46    23.6      2.56        13000         4283        2301
+     64         1      1      2.45    23.5      2.55        26089         4399        2363
+      1         8      1      1.54    14.8      1.60         5182         1163         625
+      2         8      1      2.27    21.8      2.36         7052         1531         823
+      4         8      1      2.47    23.7      2.57        12967         2450        1316
+      8         8      1      2.48    23.9      2.59        25757         3521        1892
+     16         8      1      2.48    23.8      2.57        51693         3924        2109
+     32         8      1      2.46    23.6      2.55       104142         3999        2149
+     64         8      1      2.43    23.4      2.53       210381         4142        2226
+      1        32      1      2.26    21.6      2.34        14190          796         428
+      2        32      1      2.48    23.8      2.58        25775         1432         769
+      4        32      1      2.48    23.8      2.58        51627         2575        1384
+      8        32      1      2.48    23.8      2.57       103307         3457        1858
+     16        32      1      2.47    23.8      2.57       206911         3617        1943
+     32        32      1      2.47    23.8      2.57       413906         4365        2345
+     64        32      1      2.40    23.0      2.48       854938         4294        2307
+      8         8     16      2.48    23.8      2.57        25847         3752        2016
+      8         8     64      2.48    23.8      2.58        25827         3794        2038
+      8         8    256      2.48    23.8      2.58        25847         3785        2033
+      8         8   1024      2.48    23.8      2.58        25833         3793        2038
+      8         8   4096      2.48    23.8      2.58        25817         3778        2030
+      8         8  16384      2.48    23.8      2.58        25801         3785        2034
+every checked output starts with its AAD
+
+$ build/mmo_bench mlx5_0 gather 8
+DPA clock 1.863 GHz; 64 threads, the first 12 on a core each; 1200 B payload, gather, 8 shared copies 4096 B apart
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1         1      1      0.37     3.5      0.38         2704         2613        1403
+      2         1      1      0.74     7.1      0.77         2702         2595        1393
+      4         1      1      1.47    14.1      1.53         2720         2613        1403
+      8         1      1      2.90    27.8      3.04         2758         2626        1410
+     16         1      1      4.12    39.5      4.33         3885         2710        1455
+     32         1      1      4.53    43.5      4.76         7067         3287        1765
+     64         1      1      4.37    41.9      4.57        14646         3604        1935
+      1         8      1      1.53    14.7      1.59         5216         1170         628
+      2         8      1      2.97    28.5      3.14         5381         1185         636
+      4         8      1      4.78    45.9      4.97         6692         1410         757
+      8         8      1      4.88    46.9      5.10        13105         2260        1213
+     16         8      1      4.58    43.9      4.77        27973         2653        1425
+     32         8      1      4.43    42.6      4.61        57756         2855        1533
+     64         8      1      4.24    40.7      4.40       120803         3050        1637
+      1        32      1      2.32    22.3      2.41        13786          773         415
+      2        32      1      4.38    42.1      4.65        14607          802         431
+      4        32      1      4.90    47.0      5.09        26120         1368         734
+      8        32      1      4.74    45.5      4.92        54040         2006        1077
+     16        32      1      4.58    44.0      4.76       111779         2279        1224
+     32        32      1      4.49    43.1      4.66       227932         2970        1595
+     64        32      1      4.01    38.5      4.16       510937         3176        1705
+      4        32     16      4.90    47.1      5.09        26103         1367         734
+      4        32     64      4.90    47.1      5.09        26116         1368         735
+      4        32    256      4.89    46.9      5.07        26193         1372         737
+      4        32   1024      4.89    47.0      5.09        26171         1370         735
+      4        32   4096      4.89    47.0      5.08        26158         1369         735
+      4        32  16384      4.90    47.0      5.09        26121         1367         734
+every checked output starts with its AAD
+
+$ build/mmo_bench mlx5_0 gather 16 1280
+DPA clock 1.857 GHz; 64 threads, the first 12 on a core each; 1200 B payload, gather, 16 shared copies 1280 B apart
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1         1      1      0.37     3.5      0.38         2708         2612        1407
+      2         1      1      0.74     7.1      0.77         2706         2594        1397
+      4         1      1      1.47    14.1      1.53         2725         2614        1408
+      8         1      1      2.90    27.8      3.03         2759         2625        1414
+     16         1      1      5.42    52.0      5.71         2952         2670        1438
+     32         1      1      6.40    61.5      6.68         4997         2726        1468
+     64         1      1      6.19    59.5      6.43        10331         2841        1530
+      1         8      1      1.55    14.8      1.60         5175         1161         625
+      2         8      1      3.02    29.0      3.13         5295         1185         638
+      4         8      1      5.97    57.3      6.29         5361         1180         635
+      8         8      1      7.20    69.1      7.48         8889         1935        1042
+     16         8      1      6.94    66.6      7.19        18454         2327        1253
+     32         8      1      6.43    61.7      6.66        39824         2353        1267
+     64         8      1      6.21    59.6      6.43        82436         2451        1320
+      1        32      1      2.32    22.3      2.40        13780          773         416
+      2        32      1      4.42    42.4      4.67        14475          795         428
+      4        32      1      7.21    69.2      7.52        17764          986         531
+      8        32      1      7.21    69.2      7.46        35517         1535         827
+     16        32      1      6.94    66.6      7.19        73785         1678         904
+     32        32      1      6.38    61.2      6.60       160526         2315        1247
+     64        32      1      5.54    53.2      5.74       369393         2799        1507
+      8        32     16      7.20    69.1      7.46        35554         1535         827
+      8        32     64      7.20    69.1      7.46        35549         1540         829
+      8        32    256      7.21    69.2      7.46        35521         1539         829
+      8        32   1024      7.21    69.2      7.46        35516         1539         829
+      8        32   4096      7.20    69.2      7.46        35535         1539         829
+      8        32  16384      7.20    69.2      7.46        35539         1540         829
+every checked output starts with its AAD

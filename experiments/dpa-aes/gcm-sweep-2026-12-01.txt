@@ -1,0 +1,79 @@
+## engine lcores=10,11 --ptest throughput --buffer-sz 64,256,1200,1400,16384 --burst-sz 1 --total-ops 2000000
+    lcore id    Buf Size  Burst Size    Enqueued    Dequeued  Failed Enq  Failed Deq        MOps        Gbps  Cycles/Buf
+          11          64           1     2000000     2000000           0          10    4.604597    2.357554       71.73
+          11         256           1     2000000     2000000           0          12    4.616481    9.454552       71.54
+          11        1200           1     2000000     2000000           0          12    4.608642   44.242963       71.66
+          11        1400           1     2000000     2000000           0          14    4.606836   51.596566       71.69
+          11       16384           1     2000000     2000000    34896939    34990678    1.196854  156.874063      275.95
+## engine lcores=10,11 --ptest throughput --buffer-sz 64,256,1200,1400,16384 --burst-sz 8 --total-ops 2000000
+    lcore id    Buf Size  Burst Size    Enqueued    Dequeued  Failed Enq  Failed Deq        MOps        Gbps  Cycles/Buf
+          11          64           8     2000000     2000000       96206      102858   14.323574    7.333670       23.06
+          11         256           8     2000000     2000000      119065      125318   14.328862   29.345509       23.05
+          11        1200           8     2000000     2000000     2680836     2692221    9.489183   91.096158       34.81
+          11        1400           8     2000000     2000000     1827649     1839077    9.454142  105.886393       34.93
+          11       16384           8     2000000     2000000    57953204    58062020    1.195502  156.696854      276.27
+## engine lcores=10,11 --ptest throughput --buffer-sz 64,256,1200,1400,16384 --burst-sz 32 --total-ops 2000000
+    lcore id    Buf Size  Burst Size    Enqueued    Dequeued  Failed Enq  Failed Deq        MOps        Gbps  Cycles/Buf
+          11          64          32     2000000     2000000     1596456     1604776   14.447386    7.397061       22.86
+          11         256          32     2000000     2000000     1361338     1369643   14.454530   29.602877       22.85
+          11        1200          32     2000000     2000000     3823448     3836560    9.525403   91.443866       34.67
+          11        1400          32     2000000     2000000     3609372     3622504    9.501447  106.416205       34.76
+          11       16384          32     2000000     2000000    59378756    59488972    1.194470  156.561630      276.50
+## engine lcores=10-12 --ptest throughput --buffer-sz 1200 --burst-sz 32 --total-ops 4000000
+    lcore id    Buf Size  Burst Size    Enqueued    Dequeued  Failed Enq  Failed Deq        MOps        Gbps  Cycles/Buf
+          12        1200          32     4000000     4000000    25463522    25490886    4.823509   46.305686       68.47
+          11        1200          32     4000000     4000000    24467051    24479169    4.823517   46.305763       68.47
+## engine lcores=10-14 --ptest throughput --buffer-sz 1200 --burst-sz 32 --total-ops 4000000
+    lcore id    Buf Size  Burst Size    Enqueued    Dequeued  Failed Enq  Failed Deq        MOps        Gbps  Cycles/Buf
+          12        1200          32     4000000     4000000    57766516    57821819    2.408456   23.121177      137.13
+          13        1200          32     4000000     4000000    57709081    57762955    2.408348   23.120137      137.14
+          14        1200          32     4000000     4000000    57813043    57858210    2.408281   23.119497      137.14
+          11        1200          32     4000000     4000000    57819917    57832182    2.409046   23.126837      137.10
+## engine-latency lcores=10,11 --ptest latency --buffer-sz 64,1200,16384 --burst-sz 1 --total-ops 200000
+## engine-latency lcores=10,11 --ptest latency --buffer-sz 1200 --burst-sz 32 --total-ops 200000
+## openssl lcores=10,11 --ptest throughput --buffer-sz 64,256,1200,1400,16384 --burst-sz 1 --total-ops 2000000
+    lcore id    Buf Size  Burst Size    Enqueued    Dequeued  Failed Enq  Failed Deq        MOps        Gbps  Cycles/Buf
+          11          64           1     2000000     2000000           0           0    3.420368    1.751228       96.56
+          11         256           1     2000000     2000000           0           0    2.636972    5.400519      125.25
+          11        1200           1     2000000     2000000           0           0    1.208705   11.603569      273.25
+          11        1400           1     2000000     2000000           0           0    1.066564   11.945519      309.66
+          11       16384           1     2000000     2000000           0           0    0.129498   16.973506     2550.45
+## openssl lcores=10,11 --ptest throughput --buffer-sz 64,256,1200,1400,16384 --burst-sz 32 --total-ops 2000000
+    lcore id    Buf Size  Burst Size    Enqueued    Dequeued  Failed Enq  Failed Deq        MOps        Gbps  Cycles/Buf
+          11          64          32     2000000     2000000           0           0    3.929841    2.012079       84.04
+          11         256          32     2000000     2000000           0           0    2.933255    6.007307      112.60
+          11        1200          32     2000000     2000000           0           0    1.264857   12.142630      261.12
+          11        1400          32     2000000     2000000           0           0    1.108903   12.419717      297.84
+          11       16384          32     2000000     2000000           0           0    0.128574   16.852412     2568.77
+## openssl-latency lcores=10,11 --ptest latency --buffer-sz 64,1200,16384 --burst-sz 1 --total-ops 200000
+## engine latency burst 1
+# Burst size: 1
+#     Number of bursts: 200000
+#
+#          	       Total	   Average	   Maximum	   Minimum
+#  enqueued	      200000	         1	         1	         1
+#  dequeued	      200000	         1	         1	         1
+#    cycles	   215612205	      1078	      5163	       626
+# time [us]	      652823	     3.264	    15.632	     1.895
+## engine latency burst 32
+# Burst size: 32
+#     Number of bursts: 6250
+#
+#          	       Total	   Average	   Maximum	   Minimum
+#  enqueued	      200000	        32	        32	        32
+#  dequeued	      200000	        32	        32	        32
+#    cycles	  3292945792	     16464	     28344	      3721
+# time [us]	     9970270	    49.849	    85.819	    11.266
+## openssl latency burst 1
+# Burst size: 1
+#     Number of bursts: 200000
+#
+#          	       Total	   Average	   Maximum	   Minimum
+#  enqueued	      200000	         1	         1	         1
+#  dequeued	      200000	         1	         1	         1
+#    cycles	    54203049	       271	      3289	       266
+# time [us]	      164114	     0.821	     9.958	     0.805
+## two PFs, two lcores
+    lcore id    Buf Size  Burst Size    Enqueued    Dequeued  Failed Enq  Failed Deq        MOps        Gbps  Cycles/Buf
+          11        1200          32     4000000     4000000    23711228    23737006    4.958756   47.604059       66.60
+          12        1200          32     4000000     4000000    24902194    24921056    4.958416   47.600797       66.61
