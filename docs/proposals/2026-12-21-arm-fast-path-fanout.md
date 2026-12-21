@@ -119,9 +119,14 @@ second; all of it is tokio worker time. p99 forwarding latency is the trace's
   1.39–1.44 µs per 1,452-byte packet on a thread, flat from 1 to 8 threads,
   against 2.06–2.09 µs for `poll_transmit` sending the same 54 packets. The
   stack's time per copy falls from 150–153 µs to 115–121 µs.
-- [ ] Let `offload_build` stop before sealing and return each packet's span,
+- [x] Let `offload_build` stop before sealing and return each packet's span,
   nonce, and key, so a caller can seal on the engine. Header protection keys do
   not change when the packet keys update, so the caller can hold them.
+  `Connection::offload_build_unsealed` (`e1c94cad`) returns each datagram's
+  range, header length, packet number and key phase instead of a nonce and
+  key: rustls never exposes the packet key or IV, so the caller derives them
+  from the TLS traffic secret and follows the key phase, as quic-open's DPA
+  path already does.
 - [ ] Add an `engine` mode beside `arm`: each thread has its own engine
   context, posts the seals of a whole object's fan-out, applies header
   protection as they complete, and sends. Sweep 1–4 threads and seals in
