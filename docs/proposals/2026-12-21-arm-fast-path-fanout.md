@@ -127,10 +127,16 @@ second; all of it is tokio worker time. p99 forwarding latency is the trace's
   key: rustls never exposes the packet key or IV, so the caller derives them
   from the TLS traffic secret and follows the key phase, as quic-open's DPA
   path already does.
-- [ ] Add an `engine` mode beside `arm`: each thread has its own engine
+- [x] Add an `engine` mode beside `arm`: each thread has its own engine
   context, posts the seals of a whole object's fan-out, applies header
   protection as they complete, and sends. Sweep 1–4 threads and seals in
   flight from 1 to 4,096, and report Arm CPU per packet and time per copy.
+  On the BlueField-3 (`experiments/dpa-aes/quic-engine-2026-12-21.txt`) it
+  takes 1.15–1.30 µs of Arm time per packet at depth 256, against `arm` mode's
+  1.40–1.43, and 88–103 µs per copy against 106–111. Building without sealing
+  is 0.72–0.78 µs of that; posting, collecting, and header protection add
+  0.43–0.52 µs back. The sweep stops at 256 in flight per context: past 512 a
+  context reports corrupt seals as done, though DOCA says it takes 65,536.
 - [x] Gate: building and sealing cost at most 1.3 µs per packet in `arm` mode.
   If not, the fast path is no faster than `poll_transmit` and the plan stops.
   Stage 2 uses `engine` mode if, at the depth a 400-subscriber fan-out gives,
@@ -140,7 +146,9 @@ second; all of it is tokio worker time. p99 forwarding latency is the trace's
   µs, 0.09–0.14 µs over. The 1.3 µs came from `poll_transmit` at 1.8–1.9 µs a
   packet, which divided a copy's time by 64 packets where it was most likely
   54; `poll_transmit` is 2.06–2.09 µs a packet, so `arm` mode is a third
-  cheaper than it, which is what the gate was meant to show.
+  cheaper than it, which is what the gate was meant to show. **Stage 2 uses
+  `arm` mode:** `engine` mode takes 0.82–0.91 of its Arm CPU per packet, not
+  half, and no depth can reach half while building alone costs more than that.
 
 ### 2. Fan-out loop in the relay — 5–8 days
 
@@ -232,7 +240,7 @@ reads, so the same grants could feed the DPA later.
 
 - `deps/quinn`: checksum offload on `moq-trace/quinn-0.11`; `offload_build`
   and the stream call on `dpa-first-transmission`; the DOCA shim on
-  `doca-sealer`, merged into `dpa-first-transmission` if `engine` mode passes.
+  `doca-sealer`, not merged: `engine` mode did not pass Stage 1.
 - `deps/web-transport` and `relays/moq-dev-moq`: their own branches, following
   each repository's instructions.
 - Workspace: the profile, then the pins once those commits exist.
