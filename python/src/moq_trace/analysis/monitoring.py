@@ -59,7 +59,8 @@ _LATENCY_COLUMNS = pa.schema(
         ("monotonic_ns", pa.int64()),
         ("elapsed_ns", pa.int64()),
         ("lower_ns", pa.uint64()),
-        ("count", pa.uint64()),
+        ("frames", pa.uint64()),
+        ("keyframes", pa.uint64()),
     ]
 )
 
@@ -190,16 +191,23 @@ def _read_latency(
     row = LatencySample.model_validate_json(line)
     if row.pid != host.roles["subscriber"]:
         raise ValueError("latency sample has an unexpected PID")
-    counts = dict(row.buckets)
+    if any(keyframes > frames for _, frames, keyframes in row.buckets):
+        raise ValueError("latency bucket has more keyframes than frames")
+    counts = {lower: (frames, keyframes) for lower, frames, keyframes in row.buckets}
     if len(counts) != len(row.buckets):
         raise ValueError("latency sample repeats a bucket")
     if before is not None and (
-        row.monotonic_ns <= before.monotonic_ns or any(counts.get(lower, 0) < count for lower, count in before.buckets)
+        row.monotonic_ns <= before.monotonic_ns
+        or any(
+            now < then
+            for lower, *old in before.buckets
+            for now, then in zip(counts.get(lower, (0, 0)), old, strict=True)
+        )
     ):
         raise ValueError("latency time/counters are not monotonic")
     elapsed_ns = row.monotonic_ns - host.offset_ns - origin_ns
-    for lower, count in row.buckets:
-        latencies.append((host.host, row.pid, row.monotonic_ns, elapsed_ns, lower, count))
+    for lower, frames, keyframes in row.buckets:
+        latencies.append((host.host, row.pid, row.monotonic_ns, elapsed_ns, lower, frames, keyframes))
     return row
 
 
@@ -317,7 +325,7 @@ def _write_summary(connection: duckdb.DuckDBPyConnection, path: pathlib.Path, ma
     deliveries = _records(connection, "monitoring.delivery_summary")
     start_ns, end_ns = connection.execute("SELECT start_ns, end_ns FROM monitoring.window").fetchone()
     summary = {
-        "schema_version": 2,
+        "schema_version": 3,
         "window_seconds": (end_ns - start_ns) / 1e9,
         "hosts": [host.model_dump() for host in manifest.hosts],
         "resources": _records(connection, "monitoring.resource_summary"),

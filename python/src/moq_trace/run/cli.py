@@ -56,6 +56,7 @@ def _checkout(value: str) -> tuple[str, pathlib.Path]:
 _BENCH_SETTINGS = (
     "subscribers",
     "object_size",
+    "keyframe_size",
     "fps",
     "objects_per_group",
     "warmup_seconds",
@@ -86,7 +87,7 @@ def _add_setting(parser: argparse.ArgumentParser, name: str) -> None:
     kind = next(kind for kind in typing.get_args(field.annotation) or (field.annotation,) if kind is not type(None))
     # Defaults that validators rewrite, such as the resolved peer path, are shown
     # as written in the configuration model.
-    default = "unpinned" if field.default is None else field.default
+    default = "unset" if field.default is None else field.default
     # A list setting is read as text, which the configuration model parses.
     kind = str if typing.get_origin(kind) is tuple else kind
     parser.add_argument(f"--{name.replace('_', '-')}", type=kind, help=f"{field.description} (default: {default})")

@@ -174,6 +174,15 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(command.publisher[command.publisher.index("--group-size") + 1], "29")
         self.assertNotIn("--duration", command.subscriber)
         self.assertNotIn("--duration", command.publisher)
+        self.assertNotIn("--keyframe-size", command.publisher)
+
+    def test_a_keyframe_size_reaches_the_publisher_of_an_untraced_run(self) -> None:
+        settings = dict(protocol=PROTOCOL, output=pathlib.Path("run"), relay_args=(), keyframe_size=4096)
+        with self.assertRaisesRegex(ValidationError, "needs trace off"):
+            ExperimentConfig(**settings)
+        config = ExperimentConfig(**settings, trace=False)
+        command = commands(config, placement_for(config)).publisher
+        self.assertEqual(command[command.index("--keyframe-size") + 1], "4096")
 
     def test_only_peers_on_the_relay_host_are_pinned_off_its_cpu(self) -> None:
         relay = HostConfig(ssh="me@relay.example", workdir="/tmp/runs")

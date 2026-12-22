@@ -86,8 +86,8 @@ pub fn raise_open_file_limit(sockets: u64) -> anyhow::Result<()> {
 
 /// The synthetic object shape a publisher emits.
 ///
-/// Every frame in a group is exactly `frame_size` bytes, the keyframe included,
-/// so object size stays a clean independent variable across runs.
+/// Every frame in a group is exactly `frame_size` bytes, the keyframe included unless
+/// `keyframe_size` is set, so object size stays a clean independent variable across runs.
 #[derive(clap::Args, Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Shape {
@@ -102,6 +102,13 @@ pub struct Shape {
         value_parser = clap::value_parser!(u64).range(object::MIN_FRAME_LEN as u64..)
     )]
     pub frame_size: u64,
+    /// Bytes of the keyframe that opens each group, as large as the other frames if unset.
+    #[arg(
+        long,
+        env = "MOQ_BENCH_KEYFRAME_SIZE",
+        value_parser = clap::value_parser!(u64).range(object::MIN_FRAME_LEN as u64..)
+    )]
+    pub keyframe_size: Option<u64>,
     /// Zeroed frames per group following the keyframe. May be zero.
     #[arg(long, env = "MOQ_BENCH_GROUP_SIZE", default_value_t = Shape::default().group_size)]
     pub group_size: u64,
@@ -112,8 +119,17 @@ impl Default for Shape {
         Self {
             fps: 30,
             frame_size: 16_384,
+            keyframe_size: None,
             group_size: 0,
         }
+    }
+}
+
+impl Shape {
+    /// Bytes of the keyframe that opens each group.
+    #[must_use]
+    pub fn keyframe_len(&self) -> u64 {
+        self.keyframe_size.unwrap_or(self.frame_size)
     }
 }
 

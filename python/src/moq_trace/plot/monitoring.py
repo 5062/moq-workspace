@@ -145,6 +145,7 @@ def plot_sweep(path: pathlib.Path, subtitle: str, dimension: str, runs: list[tup
     points = sorted((value, json.loads(summary.read_text()), expected) for value, summary, expected in runs)
     values = [value for value, _, _ in points]
     fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+    # The first row covers every object; the others split out the keyframes.
     latency = [(value, summary["latency"][0]) for value, summary, _ in points if summary["latency"]]
     for key, label in (("p50_ns", "p50"), ("p90_ns", "p90"), ("p99_ns", "p99"), ("p999_ns", "p99.9")):
         axes[0].plot([v for v, _ in latency], [row[key] / 1e6 for _, row in latency], marker="o", label=label)

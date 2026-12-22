@@ -39,13 +39,20 @@ pub async fn drain(
             if frames == 0 {
                 shape = object::decode(&frame.payload);
             }
-            if shape.is_some_and(|shape| len != shape.frame_size) {
+            let keyframe = frames == 0 && shape.is_some();
+            if shape.is_some_and(|shape| {
+                len != if keyframe {
+                    shape.keyframe_len()
+                } else {
+                    shape.frame_size
+                }
+            }) {
                 mismatched = true;
             }
             frames += 1;
             stats.frame_recv(connection, frame.payload.len());
             if let Some(sent) = object::sent_ns(&frame.payload) {
-                stats.latency(monotonic_ns().saturating_sub(sent));
+                stats.latency(monotonic_ns().saturating_sub(sent), keyframe);
             }
         }
 

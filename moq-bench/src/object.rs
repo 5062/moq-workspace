@@ -10,10 +10,9 @@ pub const TRACK: &str = "data";
 /// Marks the first frame of a group as a bench keyframe.
 const MAGIC: [u8; 8] = *b"moqbench";
 
-/// Bytes of keyframe header: the magic, then `frame_size`, `group_size`, and `fps`
-/// as little-endian `u64`s.
-///
-pub const HEADER_LEN: usize = MAGIC.len() + 3 * size_of::<u64>();
+/// Bytes of keyframe header: the magic, then `frame_size`, `keyframe_size`,
+/// `group_size`, and `fps` as little-endian `u64`s.
+pub const HEADER_LEN: usize = MAGIC.len() + 4 * size_of::<u64>();
 
 /// Bytes of send-time stamp at the end of every frame.
 const STAMP_LEN: usize = size_of::<u64>();
@@ -39,7 +38,7 @@ pub fn sent_ns(payload: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(payload[start..].try_into().ok()?))
 }
 
-/// Encode the keyframe that opens every group of a track, zero-padded to `frame_size`.
+/// Encode the keyframe that opens every group of a track, zero-padded to its size.
 ///
 /// The keyframe carries only the shape, which is fixed for a track, so a publisher
 /// encodes it once and every group shares the same buffer. Group sequence, path,
@@ -47,19 +46,20 @@ pub fn sent_ns(payload: &[u8]) -> Option<u64> {
 ///
 /// # Panics
 ///
-/// If `shape.frame_size` is shorter than [`MIN_FRAME_LEN`], which argument parsing
+/// If the keyframe is shorter than [`MIN_FRAME_LEN`], which argument parsing
 /// rejects.
 #[must_use]
 pub fn encode(shape: &Shape) -> Bytes {
-    let size = usize::try_from(shape.frame_size).expect("frame size fits in memory");
+    let size = usize::try_from(shape.keyframe_len()).expect("frame size fits in memory");
     assert!(
         size >= MIN_FRAME_LEN,
-        "frame size {size} is shorter than the keyframe header and stamp"
+        "keyframe size {size} is shorter than the keyframe header and stamp"
     );
 
     let mut bytes = BytesMut::with_capacity(size);
     bytes.put_slice(&MAGIC);
     bytes.put_u64_le(shape.frame_size);
+    bytes.put_u64_le(shape.keyframe_len());
     bytes.put_u64_le(shape.group_size);
     bytes.put_u64_le(shape.fps);
     bytes.resize(size, 0);
@@ -86,8 +86,9 @@ pub fn decode(payload: &[u8]) -> Option<Shape> {
     };
     Some(Shape {
         frame_size: field(0),
-        group_size: field(1),
-        fps: field(2),
+        keyframe_size: Some(field(1)),
+        group_size: field(2),
+        fps: field(3),
     })
 }
 
@@ -99,6 +100,7 @@ mod tests {
         Shape {
             fps: 30,
             frame_size: 512,
+            keyframe_size: None,
             group_size: 4,
         }
     }
@@ -113,7 +115,19 @@ mod tests {
         let decoded = decode(&encode(&shape())).unwrap();
         assert_eq!(decoded.fps, 30);
         assert_eq!(decoded.frame_size, 512);
+        assert_eq!(decoded.keyframe_len(), 512);
         assert_eq!(decoded.group_size, 4);
+    }
+
+    #[test]
+    fn keyframe_takes_its_own_size() {
+        let keyframe = encode(&Shape {
+            keyframe_size: Some(2048),
+            ..shape()
+        });
+        assert_eq!(keyframe.len(), 2048);
+        let decoded = decode(&keyframe).unwrap();
+        assert_eq!((decoded.frame_size, decoded.keyframe_len()), (512, 2048));
     }
 
     #[test]

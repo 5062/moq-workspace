@@ -131,6 +131,9 @@ class ExperimentConfig(StrictModel):
     )
     subscribers: int = Field(default=1, gt=0, description="Subscriber sessions, one subscription each.")
     object_size: int = Field(default=16_384, gt=0, description="Bytes per object.")
+    keyframe_size: int | None = Field(
+        default=None, gt=0, description="Bytes of each group's first object, if different. Needs --no-trace."
+    )
     fps: int = Field(default=30, gt=0, description="Objects published per second.")
     # One second of 30 fps video per group. Every group opens a new stream, so one
     # object per group charges stream setup to every object instead of to one per
@@ -193,6 +196,14 @@ class ExperimentConfig(StrictModel):
             if installed is not None:
                 return pathlib.Path(installed).resolve()
         return value.resolve()
+
+    @model_validator(mode="after")
+    def keyframes_are_untraced(self) -> "ExperimentConfig":
+        """Refuse a trace of two object sizes, since the analysis selects objects by one."""
+
+        if self.keyframe_size is not None and self.trace:
+            raise ValueError("keyframe_size needs trace off, because the trace analysis expects one object size")
+        return self
 
     @model_validator(mode="after")
     def remote_relay_is_reachable(self) -> "ExperimentConfig":

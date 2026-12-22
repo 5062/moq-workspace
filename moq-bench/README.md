@@ -71,7 +71,7 @@ moq-bench/target/release/moq-bench \
 
 The server accepts every flag `moq-native` defines for its server and the client
 accepts every client flag, because both flatten those configs. `--duration`,
-`--report`, `--fps`, `--frame-size`, and `--group-size` are the peers' own, and the
+`--report`, `--fps`, `--frame-size`, `--keyframe-size`, and `--group-size` are the peers' own, and the
 server logs `listening` once its listener is bound so a runner can wait for it.
 
 With `MOQ_BENCH_DELIVERY=1`, the client additionally writes version-1
@@ -100,17 +100,19 @@ for `subscriptions=<N>` before it measures, which are the same observables
 
 ## Shape
 
-Every frame in a group is exactly `--frame-size` bytes, the keyframe included, so
-`--frame-size` must be at least 40 bytes: the 32-byte keyframe header and an
-8-byte stamp. The keyframe is a binary header of the magic `moqbench` followed by
-`frame_size`, `group_size`, and `fps` as little-endian `u64`s, zero-padded to the
-frame size. Group sequence and path are already on the wire.
+Every frame in a group is exactly `--frame-size` bytes. The keyframe is too, unless
+`--keyframe-size` gives it its own size, as in encoded video. Both must be at least
+48 bytes: the 40-byte keyframe header and an 8-byte stamp. The keyframe is a binary
+header of the magic `moqbench` followed by `frame_size`, `keyframe_size`,
+`group_size`, and `fps` as little-endian `u64`s, zero-padded to the keyframe's
+size. Group sequence and path are already on the wire.
 
 Every frame ends with its send time, the publisher's `CLOCK_MONOTONIC` in
 nanoseconds as a little-endian `u64`. A subscriber subtracts it from its own clock
 on arrival and keeps a cumulative histogram with buckets at most 1.6% wide. With
 `MOQ_BENCH_DELIVERY` set it prints the histogram's non-empty buckets each second as
-`MOQ_BENCH_LATENCY {"schema_version":1,"monotonic_ns":…,"pid":…,"buckets":[[lower_ns,count],…]}`.
+`MOQ_BENCH_LATENCY {"schema_version":2,"monotonic_ns":…,"pid":…,"buckets":[[lower_ns,frames,keyframes],…]}`,
+where `frames` includes the keyframes.
 The two clocks agree only on one host, so the analysis keeps these figures only when
 the publisher and subscriber share one.
 

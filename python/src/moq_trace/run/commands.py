@@ -47,6 +47,7 @@ def _peer(config: ExperimentConfig, placement: Placement, role: str, cpus: Seque
         str(config.fps),
         "--frame-size",
         str(config.object_size),
+        *(["--keyframe-size", str(config.keyframe_size)] if config.keyframe_size is not None else []),
         # The peers count the frames after each group's keyframe.
         "--group-size",
         str(config.objects_per_group - 1),

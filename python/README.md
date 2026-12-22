@@ -91,6 +91,10 @@ share one stream's setup. One object per group charges that setup to every
 object, which is a stress case; the default of 30 is one second of 30 fps video.
 `metrics.position_statistics` reports object metrics separately for the first
 object of each group and for the rest, so the setup cost stays visible.
+`--keyframe-size` makes the first object of each group a different size, as in
+encoded video. It needs `--no-trace`, because the trace analysis expects one object
+size. `monitoring-summary.json` gives the subscriber's latency for all objects, the
+keyframes, and the others.
 
 Each relay gets its own subdirectory under `--output`. By default, the directory
 under `artifacts/` starts with a UTC timestamp and the relay names, followed by

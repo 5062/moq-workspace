@@ -16,7 +16,15 @@ pub struct Stats {
     subscriptions: AtomicU64,
     mismatches: AtomicU64,
     received: Vec<Received>,
-    latency: Vec<AtomicU64>,
+    latency: Vec<Latency>,
+}
+
+/// One bucket of the latency histogram.
+#[derive(Default)]
+struct Latency {
+    frames: AtomicU64,
+    /// How many of `frames` were keyframes.
+    keyframes: AtomicU64,
 }
 
 /// Sub-buckets per power of two in the latency histogram, so a bucket is at most
@@ -95,7 +103,7 @@ impl Stats {
             subscriptions: AtomicU64::default(),
             mismatches: AtomicU64::default(),
             received: (0..connections).map(|_| Received::default()).collect(),
-            latency: (0..BUCKETS).map(|_| AtomicU64::default()).collect(),
+            latency: (0..BUCKETS).map(|_| Latency::default()).collect(),
         }
     }
     /// Count a session as live until the returned guard drops.
@@ -126,8 +134,12 @@ impl Stats {
 
     /// Record one frame's publish-to-receive time. It is meaningful only when the
     /// publisher stamped it on this host's clock.
-    pub fn latency(&self, ns: u64) {
-        self.latency[bucket(ns)].fetch_add(1, Ordering::Relaxed);
+    pub fn latency(&self, ns: u64, keyframe: bool) {
+        let bucket = &self.latency[bucket(ns)];
+        bucket.frames.fetch_add(1, Ordering::Relaxed);
+        if keyframe {
+            bucket.keyframes.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Record one received group.
@@ -209,8 +221,8 @@ impl Stats {
     }
 
     /// Write cumulative received payload counters and the cumulative latency
-    /// histogram, as `[lower_ns, count]` pairs of its non-empty buckets, on the
-    /// Linux host clock.
+    /// histogram, as `[lower_ns, frames, keyframes]` of its non-empty buckets, on
+    /// the Linux host clock. `frames` includes the keyframes.
     ///
     /// The records go to stderr in one write under its lock, beside the logs.
     /// Over ssh, stdout and stderr travel as separate streams that a runner
@@ -236,14 +248,16 @@ impl Stats {
             .latency
             .iter()
             .enumerate()
-            .filter_map(|(index, count)| {
-                let count = count.load(Ordering::Relaxed);
-                (count > 0).then(|| format!("[{},{count}]", lower_ns(index)))
+            .filter_map(|(index, bucket)| {
+                // Keyframes first: they are counted last, so they never exceed the frames.
+                let keyframes = bucket.keyframes.load(Ordering::Acquire);
+                let frames = bucket.frames.load(Ordering::Relaxed);
+                (frames > 0).then(|| format!("[{},{frames},{keyframes}]", lower_ns(index)))
             })
             .collect();
         writeln!(
             report,
-            "MOQ_BENCH_LATENCY {{\"schema_version\":1,\"monotonic_ns\":{ns},\"pid\":{pid},\"buckets\":[{}]}}",
+            "MOQ_BENCH_LATENCY {{\"schema_version\":2,\"monotonic_ns\":{ns},\"pid\":{pid},\"buckets\":[{}]}}",
             buckets.join(",")
         )
         .expect("writing to a String cannot fail");
