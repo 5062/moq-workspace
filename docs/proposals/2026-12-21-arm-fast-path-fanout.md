@@ -590,8 +590,41 @@ relay's CPU per copy, so the steps are slightly overstated. Means of two runs:
   left out (unsafe, since a lost tail then has no timer), Tokio's CPU rose from
   46 to 62 µs per copy. The likely reason is that the driver then runs more
   often on fewer acknowledgements at a time; this was not checked.
-- Not measured: more than 400 subscribers, several tracks per connection, or
-  loss, any of which could make the lock busier.
+
+**Under harder loads** (2026-12-22, artifacts
+`e2e-load-2026-12-22-bf3-{s400-1,s800-1,s1600-1,t4-2,t4-3,k128-1,k128-2,loss1-1}-notrace`,
+probe and scripts in `e2e-load-2026-12-22-patches`). The same timers, plus the
+wait for the lock in the connection's driver, which processes acknowledgements.
+Means per call, or both runs where there are two:
+
+| Load | Copy, µs | Pool waits, µs | Bookkeeping, µs | Driver waits, µs | Driver finds it held |
+| --- | --: | --: | --: | --: | --: |
+| 400 subscribers | 39.2 | 0.19 | 8.8 | 0.43 | 0.9% |
+| 800 subscribers | 40.1 | 0.30 | 9.3 | 0.42 | 0.5% |
+| 1,600 subscribers | 41.4 | 0.33 | 10.4 | 1.16 | 0.5% |
+| 200 subscribers, 4 tracks each | 38.7, 38.1 | 0.42, 0.46 | 9.2, 9.1 | 1.15, 1.08 | 2.6%, 2.5% |
+| 200 subscribers, 128 KiB objects | 283, 279 | 0.28, 0.27 | 64.3, 64.8 | 1.99, 1.89 | 1.5%, 1.6% |
+| 400 subscribers, 1% loss | 37.5 | 0.20 | 8.4 | 0.41 | 0.8% |
+
+- **The lock stays idle.** The pool found it held for at most 0.6% of copies and
+  spent at most 1.2% of a copy waiting. The driver's worst mean wait is 2 µs.
+  All of a connection's tracks belong to one pool thread, so pool threads never
+  wait for each other.
+- **The tails are rare.** The pool's p99.9 wait is about 45 µs with four tracks
+  and the driver's is about 290 µs with 128 KiB objects, one copy's length.
+  A few waits per run reach 3–15 ms, probably a preempted holder.
+- **Bookkeeping is 22–25% of a copy in every case**, so it is all that grants
+  could take off the critical path. For 128 KiB objects that is an estimated
+  1.6 ms for the last of a thread's 25 copies.
+- **The loss was injected** by spoiling the tag of 1% of the relay's packets, so
+  subscribers discard them. Bursts were not tried.
+- **1,600 subscribers is past what this setup carries cleanly:** the
+  subscribers' p99.9 is 524 ms and some connections fall behind. The lock is not
+  the cause; what is was not looked into.
+
+**Conclusion: do not build grants to remove the lock.** They would move a
+quarter of a copy's work off the critical path and leave CPU per copy about the
+same.
 
 ### 4. Evaluation — 5 days or more
 
