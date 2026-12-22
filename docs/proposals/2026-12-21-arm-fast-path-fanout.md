@@ -626,6 +626,25 @@ Means per call, or both runs where there are two:
 quarter of a copy's work off the critical path and leave CPU per copy about the
 same.
 
+**Larger packets do not help much either** (2026-12-22, artifacts
+`e2e-mtu-2026-12-22-bf3-{baseline,baseline-mtu,fast8,fast8-mtu}-{1,2}-notrace`,
+profiles in `e2e-mtu-2026-12-22-setup`). moq-dev leaves path MTU discovery off,
+so every relay number here is for 1,200-byte packets. Turned on with
+`MOQ_SERVER_QUIC_MTU_DISCOVERY=true` it works through the DPDK socket. Two
+interleaved runs each at 400 subscribers, 16 KiB objects, no packet capture:
+
+| | Baseline | Baseline, discovery | Stage 2 | Stage 2, discovery |
+| --- | --- | --- | --- | --- |
+| Packets at the subscriber host | 4.22, 4.23 M | 3.41, 3.42 M | 4.51, 4.50 M | 3.68, 3.67 M |
+| Worker CPU per copy | 123, 124 µs | 119, 120 µs | 81, 81 µs | 79, 79 µs |
+| Subscriber p99 | 7.4, 7.5 ms | 7.6, 7.5 ms | 7.3, 7.3 ms | 7.5, 7.4 ms |
+
+- 18–19% fewer packets saves 2–3% of the CPU, so most of a copy's cost does not
+  follow the packet count.
+- The subscriber's latency does not change. It hides small gains in the relay,
+  and latency on the wire was not measured.
+- Discovery stays off in the profiles, which keeps the numbers above comparable.
+
 ### 4. Evaluation — 5 days or more
 
 - [ ] 100 to 1,600 subscribers, with the software plan's relay as the
