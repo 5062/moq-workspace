@@ -914,24 +914,56 @@ At 1,600 subscribers, two runs with 8 pool threads and one with 12; at 400, one 
 - **The congestion window is not the limit.** It let at least 99.9% of the copies out
   whole with 8 threads and 99.3% with 12. The rest had windows of 9–125 KB, as after
   loss, and mostly took 25–120 ms more.
-- **More threads send sooner, but keyframes do not arrive sooner.** Without the probe,
-  10 and 12 threads gave a keyframe p50 of 34–40 ms and a p99 of 113–128 ms, against
-  38–41 and 73–120 ms with 8. Other objects' p50 fell from 4.0 to 3.2 ms with 12. CPU
-  per copy did not change at 1,600; at 400 it rose from 83 to 98 µs (one run).
-- **So something after the relay's send limits delivery, probably the subscriber
-  host.** Its 100 Gb/s port dropped packets for want of a receive buffer (ring of 1,024,
-  8,192 possible) in 1 of 37 seconds with 8 threads and 6 of 37 with 12, up to 23,000 a
-  second, and never with equal objects or at 400. That fits the worse p99 with more
-  threads. It does not explain the median; a slow receive path would, but no capture
-  has shown it. Stage 2's keyframe latencies at 1,600 are therefore upper bounds.
+- **More threads send sooner, but the subscribers' times hardly show it.** Without the
+  probe, 10 and 12 threads gave a keyframe p50 of 34–40 ms and a p99 of 113–128 ms,
+  against 38–41 and 73–120 ms with 8. Other objects' p50 fell from 4.0 to 3.2 ms with
+  12. CPU per copy did not change at 1,600; at 400 it rose from 83 to 98 µs (one run).
+  "Where the rest of the time goes" below finds what hid the gain.
+- **The subscriber host drops packets in some keyframes.** Its port ran out of receive
+  buffers in 1 of 37 seconds with 8 threads and 6 of 37 with 12, up to 23,000 packets a
+  second, and never with equal objects or at 400.
 - **The baseline's failure at 1,600 is its own.** Three more runs counted the drops: with
   10 workers it collapsed in one and lagged in one with none dropped, and with 15 it
   fell behind with drops in a single second. That makes 2 collapses in 5 runs at 10
   workers and none of 4 keeping up at 15.
-- **This does not make the case for grants.** They could move about a quarter of each
-  copy off the critical path. Going from 8 to 12 threads cut the relay's own time by
-  about as much (p50 25.6 to 18.7 ms), costs no new design, and gained subscribers
-  nothing in this setup.
+
+**Where the rest of the time goes** (2026-12-22, artifacts `e2e-kfsub-2026-12-22-bf3-*`,
+scripts in `e2e-kfsub-2026-12-22-setup`). Header captures at the subscriber host, 11 or
+12 keyframes each, show when the publisher finished sending a keyframe and when each copy
+was whole in the kernel. Medians in ms, one row per capture:
+
+| Subscribers, relay | Receive ring | Publisher sends it | Then until the copy is whole | Whole, from the start | Subscriber has it |
+| --- | --: | --: | --: | --: | --: |
+| 100, baseline 8 workers | 1,024 | 0.4 | 4.5 | 5.2 | 5.6 |
+| 100, Stage 2 | 1,024 | 0.4 | 2.5 | 3.0 | 3.7 |
+| 400, baseline 8 workers | 1,024 | 0.4 | 23.0 | 24.3 | 24.4 |
+| 400, Stage 2 | 1,024 | 0.5 | 7.2 | 8.0 | 8.8 |
+| 1,600, baseline 10 workers | 1,024 | 0.4 | 45.1 (p90 233) | 45.4 | 45.1 |
+| 1,600, Stage 2 | 1,024 | 10.5 | 28.8 (p90 49) | 38.2 | 39.3 |
+| 1,600, Stage 2 | 1,024 | 13.1 | 27.9 | 39.6 | 41.9 |
+| 1,600, Stage 2 | 8,192 | 14.1 | 27.3 | 39.7 | 41.9 |
+| 1,600, Stage 2 | 8,192 | 7.1 | 30.4 | 37.5 | 39.9 |
+| 1,600, Stage 2, 12 threads | 1,024 | 14.3 | 20.2 | 32.2 | 36.2 |
+| 1,600, Stage 2, 12 threads | 8,192 | 1.1 | 23.4 | 28.0 | 33.0 |
+
+- **The missing time is before the relay's send, not after it.** With Stage 2 at 1,600
+  the publisher sends 13–100 KB, then waits for the relay's acknowledgements, some of
+  them 3–8 ms apart. The keyframe reaches the relay 7–14 ms late in five of the six
+  captures. The pool starts on a frame only once it is complete, so every copy waits.
+- **The baseline's one capture at 1,600 shows no such wait**: the publisher's window took
+  the whole keyframe at once. So Stage 2 may cause it, for example by acknowledging the
+  publisher late. That was not looked into, and one capture does not settle it.
+- **The subscriber host adds 1–2 ms with 8 threads and 4–5 ms with 12**, so it does start
+  to fall behind at 12.
+- **A larger ring stops the drops.** With 8,192 there were none in nine runs. Without
+  a capture, keyframe p99 was 71–73 ms with 8 threads and 83–84 ms with 12, two runs
+  each. Medians did not change, and the baseline with 10 workers still collapsed in one
+  of two runs. The host is back at 1,024; keyframe p99s at 1,600 above include drops.
+- **More threads do help.** Counted from the publisher's last packet, 12 threads bring
+  the median copy in at 20–23 ms against 27–30 with 8.
+- **Grants are worth more here than estimated at 400, but come third.** A quarter off
+  each send call would take an estimated 7 ms off the median keyframe at 1,600. More
+  threads gain about as much with a setting, and the publisher's wait costs up to 14 ms.
 
 ## Effort
 
