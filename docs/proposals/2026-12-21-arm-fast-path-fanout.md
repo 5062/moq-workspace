@@ -385,8 +385,7 @@ thread, on that thread's own NIC queue.
 **Stage 2 is not explained.** Per object, untraced, each pool thread is busy
 1.8 ms and each tokio worker 2.4 ms. With the floor that predicts a p99
 between 3.2 ms (the pool alone) and 5.4 ms (one after the other), against
-7.4–7.6 ms measured, so its match with the baseline is a coincidence. The
-relay logged no DPDK drops. Two candidates:
+7.4–7.6 ms measured. The relay logged no DPDK drops. Two candidates:
 
 - The pool and the tokio workers get in each other's way. The workers are not
   pinned, so they can run on the pool's cores, and both take the connection
@@ -395,7 +394,31 @@ relay logged no DPDK drops. Two candidates:
   threads. Its average load is low, but that does not show how fast it
   spreads a burst.
 
-Keeping the tokio workers off cores 7-14 in one untraced run tests the first.
+**Keeping the workers off the pool's cores changes nothing** (`--relay-cpu
+0-6`, artifacts `e2e-pinned-2026-12-22-bf3-fast8-notrace`, one run, every
+copy delivered). The thread affinities confirm the split: workers on 0–6,
+one pool thread on each of 7–14, the poller on 15.
+
+| Stage 2, untraced | Unpinned (two runs) | Workers on 0–6 |
+| --- | --- | --- |
+| p50 | 3.24, 3.11 ms | 3.18 ms |
+| p99 | 7.60, 7.41 ms | 7.34 ms |
+| CPU per copy | 86, 82 µs | 82 µs |
+
+The delay now looks to be after the relay. In all three runs about 12–13% of
+copies form a separate bump at 6–7.5 ms, which sets the p99. The traced
+Stage 2 run has no such bump at the relay: copies leave evenly from 0 to
+4.8 ms after the object arrives, alike on all eight threads. Untraced, the
+walk should end sooner still. That points to the subscriber process: 90 ms of
+CPU per object done in about 7 ms means some 13 threads busy at once. It is
+not proven, because the traced run did not measure arrival, and time the pool
+spends blocked on a connection lock does not show as CPU. If it holds, the
+end-to-end p99 cannot judge Stage 2, and may be capping the baseline too.
+
+A packet capture on winterfell01, which holds both the publisher and the
+subscribers, would settle it: the time from the publisher's packets to each
+copy's arrival at the NIC is the relay's latency, untraced and without the
+subscriber process.
 
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
