@@ -775,6 +775,44 @@ CPU per copy of the improved baseline by worker count, µs:
   Fewer than 8 baseline workers were not tried, so the baseline may improve
   further at small fan-outs.
 
+**What sets the tail at 1,600 subscribers** (2026-12-22, artifacts
+`e2e-tail-2026-12-22-bf3-{w10,fast8}-{1,2}-s1600-notrace`, each with `wire.pcap`
+and what `wiretail.py`, `slowsubs.py`, and `publisher.py` in
+`e2e-tail-2026-12-22-setup` read from it). A 15 s header capture on winterfell01
+in the settled part of each run, no capture drops, about 712,000 copies per run.
+The wire time runs from the publisher's first packet of an object to the copy's
+last packet at the subscriber host. Two runs each:
+
+| ms | Baseline, 10 workers | Stage 2 |
+| --- | --- | --- |
+| Wire p50 | 11.0, 11.1 | 4.2, 4.2 |
+| Wire p90 | 16.1, 16.2 | 7.2, 7.1 |
+| Wire p99 | 20.3, 21.2 | 10.8, 11.0 |
+| Wire p99.9 | 23.5, 24.6 | 13.5, 19.2 |
+| Subscriber's own p50, same seconds | 11.8, 11.9 | 5.9, 6.1 |
+| Subscriber's own p99, same seconds | 23.3, 25.2 | 21.5, 24.4 |
+
+- **Stage 2 halves the relay's p99 at 1,600 subscribers too.** The equal tails in
+  the tables above come from the subscriber host.
+- **Stage 2's tail is added after the packets arrive.** Its p99 is 11–13 ms higher
+  at the subscriber than on the wire; the baseline's is 3–4 ms higher. The
+  publisher is not the cause: its objects start within 1.7 ms of a steady 30 a
+  second and leave in under 0.2 ms.
+- **The subscriber host is not short of CPU.** Its bench threads ran on 11–13 of
+  192 CPUs and waited about 1 µs for one, softirqs took 0.9–1.5 cores with no CPU
+  above 4%, and no packet was dropped. That leaves the bench subscriber itself,
+  one tokio runtime with 192 workers for all 1,600 connections. What in it waits
+  was not found.
+- **On the wire, Stage 2's slowest 1% are whole objects**: 5% of the objects hold
+  83–92% of them. The first object of a group is the slow one, with a median of 8 ms
+  against 4.1 ms.
+- **The baseline's slowest 1% are the same few subscribers**: 5% of them hold
+  87–97%. Their copies leave in two parts over 5 ms apart, in most objects for
+  30 and 64 of the 1,600. Why was not looked into.
+
+The subscriber's p99 therefore cannot judge the relay at 1,600 subscribers, as at
+400. Compare tails on the wire until the bench subscriber is fixed.
+
 ## Effort
 
 | To reach | Stages | Working days |
