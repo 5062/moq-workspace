@@ -618,9 +618,8 @@ Means per call, or both runs where there are two:
   1.6 ms for the last of a thread's 25 copies.
 - **The loss was injected** by spoiling the tag of 1% of the relay's packets, so
   subscribers discard them. Bursts were not tried.
-- **1,600 subscribers is past what this setup carries cleanly:** the
-  subscribers' p99.9 is 524 ms and some connections fall behind. The lock is not
-  the cause; what is was not looked into.
+- **1,600 subscribers looked overloaded, with a p99.9 of 524 ms.** That was the
+  backlog from everyone joining at once; see "1,600 subscribers" under Stage 4.
 
 **Conclusion: do not build grants to remove the lock.** They would move a
 quarter of a copy's work off the critical path and leave CPU per copy about the
@@ -641,8 +640,9 @@ interleaved runs each at 400 subscribers, 16 KiB objects, no packet capture:
 
 - 18–19% fewer packets saves 2–3% of the CPU, so most of a copy's cost does not
   follow the packet count.
-- The subscriber's latency does not change. It hides small gains in the relay,
-  and latency on the wire was not measured.
+- The subscriber's latency does not change over the default 20 s window, which
+  hides small gains in the relay (see "The window starts too early" under
+  Stage 4). Latency on the wire was not measured.
 - Discovery stays off in the profiles, which keeps the numbers above comparable.
 
 ### 4. Evaluation — 5 days or more
@@ -651,6 +651,53 @@ interleaved runs each at 400 subscribers, 16 KiB objects, no packet capture:
   baseline, not today's.
 - [ ] Loss at the subscribers, which moves copies back to the slow path.
 - [ ] A workload with periodic large keyframes.
+
+**1,600 subscribers** (2026-12-22, artifacts
+`e2e-scale-2026-12-22-bf3-s1600-{warm-fast8-1,warm-baseline-1,warm-baseline-2,warm-baseline-w15-1,warm-baseline-w15-2,g5-fast8-1}-notrace`,
+profile and scripts in `e2e-scale-2026-12-22-setup`). 48,000 copies are due each
+second. Measured for 20 s after a 15 s warm-up; CPU leaves out the poller:
+
+| | Baseline, 8 workers | Baseline, 15 workers | Stage 2, 8 workers + 8 pool |
+| --- | --- | --- | --- |
+| Runs | 2 | 2 | 1 |
+| Copies delivered per second | 2,757, 4,620 | 48,000, 47,999 | 48,002 |
+| Relay CPU, cores | 7.5, 7.5 | 7.5, 7.6 | 3.9 |
+| CPU per copy | not meaningful | 156, 159 µs | 80 µs |
+| Subscriber p50 | 18, 20 s | 9.8, 10.1 ms | 6.2 ms |
+| Subscriber p99 | 28, 30 s | 22.5, 22.5 ms | 23.9 ms |
+| Subscriber p99.9 | 31, 31 s | 51, 48 ms | 50 ms |
+
+- **The baseline with 8 workers collapses.** Carrying 1,600 takes it about 7.5
+  cores, which is all that 8 workers give. The join backlog puts it behind and it
+  never catches up: it sends 2–3 Gbit/s, of which about 0.4–0.6 arrives as
+  complete objects. Where the rest goes was not looked into.
+- **With 15 workers the baseline keeps up**, at twice Stage 2's CPU. Stage 2's
+  median is about 40% lower; the tails are the same.
+- **Both relays fall behind while subscribers join.** All 1,600 subscribe within
+  a second. Stage 2 delivers objects up to 5.5 s late and recovers 8–10 s after
+  the start; the baseline with 15 workers recovers a little sooner.
+- **What slows Stage 2's recovery is not known.** Its threads are far from busy.
+  The subscriber host's NIC dropped 881,000 packets in the first seconds, but
+  groups of 5 objects instead of 30, so less to catch up on, cut that to 41,000
+  and recovery took as long.
+
+**The window starts too early.** The default 1 s warm-up measures the joins. At
+400 subscribers too, the subscriber's own latency falls for the first 10–15 s
+while latency on the wire is flat from the start, so the cause is on the
+subscriber host; it was not found. Sliced from the 400-subscriber `rts` and `mtu`
+runs above (4 baseline and 6 Stage 2, discovery off):
+
+| Subscriber's own latency, ms | Baseline | Stage 2 |
+| --- | --- | --- |
+| p50 / p99, 1–8 s after the first delivery | ~4.5 / 7.6–7.9 | ~4.5 / 7.5–7.8 |
+| p50, 15–23 s | 3.28–3.41 | 2.72–2.85 |
+| p99, 15–23 s | 6.03–6.49 | 4.92–5.31 |
+
+So the 7.4 ms p99 that both relays share in the sections above is mostly the
+unsettled start. Once settled, Stage 2's gain reaches the subscriber.
+
+**For the rest of Stage 4:** warm up for 15 s, and give the baseline 15 workers so
+that both relays may use the whole card.
 
 ## Effort
 
