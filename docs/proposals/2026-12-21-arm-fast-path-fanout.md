@@ -415,10 +415,39 @@ not proven, because the traced run did not measure arrival, and time the pool
 spends blocked on a connection lock does not show as CPU. If it holds, the
 end-to-end p99 cannot judge Stage 2, and may be capping the baseline too.
 
-A packet capture on winterfell01, which holds both the publisher and the
-subscribers, would settle it: the time from the publisher's packets to each
-copy's arrival at the NIC is the relay's latency, untraced and without the
-subscriber process.
+**On the wire** (2026-12-22, artifacts
+`e2e-wire-2026-12-22-bf3-{baseline,fast8}-notrace`, each with its `wire.pcap`
+and the `wire.py` that reads it). A header capture on winterfell01 times each
+copy from the publisher's first packet of the object to the copy's last packet
+at the NIC: the relay plus the network, untraced, without the subscriber
+process. One run each, 400 subscribers, about 249,000 copies, all complete, no
+capture drops.
+
+| | Baseline | Stage 2 | Mark (half the baseline) |
+| --- | --- | --- | --- |
+| Wire p50 | 2.88 ms | 1.18 ms | |
+| Wire p90 | 4.90 ms | 1.88 ms | |
+| Wire p99 | 5.85 ms | 4.55 ms | ≤ 2.93 ms, failed |
+| Wire p99, without each group's first object | 5.68 ms | 2.53 ms | ≤ 2.93 ms, would pass |
+| Wire p99, each group's first object | 6.92 ms | 5.93 ms | |
+| Wire p99.9 | 6.73 ms | 16.5 ms | |
+| Subscriber's own p50 / p99 | 3.80 / 7.54 ms | 3.31 / 7.47 ms | |
+| Worker CPU per copy | 123 µs | 84 µs | ≤ 86 µs, passed |
+
+- **The pool works.** Copies leave evenly over about 2 ms, as its 1.8 ms of
+  CPU per thread predicts, and the median is 2.4 times better.
+- **The subscriber process hid it.** It adds 2.1 ms to Stage 2's median and
+  2.9 ms to its p99, so its histogram cannot judge the relay at 400
+  subscribers.
+- **The first object of each group fails the gate.** Its median is 2.94 ms
+  against 1.16 ms for the rest, near the baseline's 3.48 ms: its stream
+  still opens on the tokio workers. It is one copy in 30, enough to set p99.
+- **Rare stalls set p99.9.** Of 622 objects, one reached all 400 subscribers
+  about 28 ms late and another 320 of them about 17 ms late, and now and then
+  one pool thread's 50 copies are late together. The cause is not known.
+
+The next change is to open each group's streams before its first object
+arrives.
 
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
