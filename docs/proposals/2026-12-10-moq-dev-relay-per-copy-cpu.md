@@ -1,7 +1,33 @@
 # Cutting moq-dev relay CPU per copy in software
 
-Status: proposed plan. No code has changed. Every saving below is an estimate
-from one profile and must be re-measured after each step.
+Status: steps 1 and 2 are built, step 3 is a log filter, and the checksum of
+step 0 is offloaded. Together steps 1–3 save 15% of relay CPU per copy at 400
+subscribers. Step 4 is Stage 2 of the
+[fast path plan](2026-12-21-arm-fast-path-fanout.md).
+The evidence and the estimates below are from before these changes.
+
+## Results
+
+2026-12-22, relay on the BlueField-3 with 8 workers, 400 subscribers, 16 KiB
+objects at 30 fps, untraced, 15 s warm-up, 20 s measured. Mean of two runs, with
+the DPDK poller left out. Artifacts `e2e-software-2026-12-22-*`.
+
+| Relay | CPU per copy, µs | Saved by the step | Estimate |
+|---|--:|--:|--:|
+| Before | 123.4 | | |
+| Step 1, wake only the branch that has work | 113.4 | 8% | 10–13% |
+| Step 2, one write per object | 109.2 | 4% | 3–5% |
+| Step 3, `RUST_LOG` filter on the connection span | 105.3 | 4% | 3–4% |
+
+- **Subscriber latency did not get worse.** The median stayed at 3.2–3.5 ms; p99
+  varied from 5.4 to 10.4 ms across all these runs, more than between steps.
+- **Leaving tracing out of the build saves 2% after step 2** (107.2 µs), so the
+  hooks were left alone.
+- **The saving depends on the worker count.** With 15 workers, which cost more CPU
+  per copy to begin with, the relay went from 138 to 130 µs at 400 subscribers and
+  from 140 to 145 µs at 100.
+- **No new profile was taken.** `perf` on the card needs root. The 800-subscriber
+  runs were made only with all three steps, not after each.
 
 ## Objective
 
@@ -62,7 +88,7 @@ Each step lands alone and is measured the same way before the next starts:
 
 - [ ] Copy `/var/tmp/moq-perf/{perf.data,record.sh}` from the BF3 into
   `artifacts/phase0-bf3-perf-400`.
-- [ ] Offload the UDP checksum to the NIC in the Quinn fork's DPDK socket. Set
+- [x] Offload the UDP checksum to the NIC in the Quinn fork's DPDK socket. Set
   the mbuf TX checksum flags and write only the pseudo-header sum. Keep a valid
   checksum, since Linux GRO drops zero-checksum datagrams. This is about 13% of
   worker CPU.
@@ -75,13 +101,13 @@ Each step lands alone and is measured the same way before the next starts:
 
 Estimated saving: 10–13%.
 
-- [ ] Give each sub-future of the IETF session its own wakeup, so a new object
+- [x] Give each sub-future of the IETF session its own wakeup, so a new object
   no longer re-polls the accept loops, the control reader, and the bandwidth
   sampler. Options: poll the halves through `FuturesUnordered`, which tracks
   which child was woken, or move them into the existing `TaskSet`. An error
   from any half must still end the session.
-- [ ] Check the lite session for the same pattern and fix it the same way.
-- [ ] Run `just rs loom` and `just test` in moq-dev. The risk is a lost wakeup.
+- [x] Check the lite session for the same pattern and fix it the same way.
+- [x] Run moq-net's loom and unit tests. The risk is a lost wakeup.
 
 This changes no API or wire behavior, so it is a candidate for moq-dev upstream.
 
@@ -89,19 +115,21 @@ This changes no API or wire behavior, so it is a candidate for moq-dev upstream.
 
 Estimated saving: 3–5%.
 
-- [ ] In `run_group`, encode the object header and length into one buffer and
+- [x] In `run_group`, encode the object header and length into one buffer and
   pass header and payload to quinn together with `write_chunks`. That is one
   connection lock and one driver wakeup per copy instead of three or four.
-- [ ] Keep `batched_and_streamed_frames_encode_identically` passing; it guards
+- [x] Keep `batched_and_streamed_frames_encode_identically` passing; it guards
   the wire format.
 
 ### 3. Free instrumentation when nothing records
 
 Estimated saving: 3–4%.
 
-- [ ] Make the fork's trace hooks and `tracing` spans skip their work when no
-  session is recording. The provider contract does not change. Per AGENTS.md,
-  the fork owns where its hooks go.
+- [x] The hooks already check whether a session records before reading a clock.
+  Most of the cost is the relay's `conn` log span, entered on every poll of a
+  session. The BF3 profiles turn it off with
+  `RUST_LOG=info,moq_relay::connection=warn`, so later log lines of a session
+  lose their connection number and that module's INFO lines are gone.
 
 ### 4. Fan out per object
 

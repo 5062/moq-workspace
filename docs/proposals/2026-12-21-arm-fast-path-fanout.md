@@ -1,8 +1,8 @@
 # A fast path for fan-out on the BlueField-3 Arm cores
 
 Status: Stages 0–2 are built. Stage 2 passes its gate when timed on the wire
-without tracing, and failed it traced. Stages 3 and 4 are not started. Effort
-figures are estimates in working days.
+without tracing, and failed it traced. Stage 3 is not started; Stage 4 has its
+scaling runs, against an improved baseline. Effort figures are estimates in working days.
 
 ## Objective
 
@@ -647,9 +647,8 @@ interleaved runs each at 400 subscribers, 16 KiB objects, no packet capture:
 
 ### 4. Evaluation — 5 days or more
 
-- [ ] 100 to 1,600 subscribers, with the software plan's relay as the
-  baseline, not today's. Run against today's relay below; the software plan's
-  steps 1–3 are not built.
+- [x] 100 to 1,600 subscribers, with the software plan's relay as the
+  baseline, not today's. Both are below; "The improved baseline" is the result.
 - [ ] Loss at the subscribers, which moves copies back to the slow path.
 - [ ] A workload with periodic large keyframes.
 
@@ -697,8 +696,9 @@ runs above (4 baseline and 6 Stage 2, discovery off):
 So the 7.4 ms p99 that both relays share in the sections above is mostly the
 unsettled start. Once settled, Stage 2's gain reaches the subscriber.
 
-**For the rest of Stage 4:** warm up for 15 s, and give the baseline 15 workers so
-that both relays may use the whole card.
+**For the rest of Stage 4:** warm up for 15 s, and give the baseline the fewest
+workers that keep up. 15 lets both relays use the whole card but costs the
+baseline CPU.
 
 **Scaling, 100 to 1,600 subscribers** (2026-12-22, artifacts
 `e2e-stage4-2026-12-22-bf3-{baseline,fast8}-s{100,200,400,800,1600}-{1,2,3}-notrace`,
@@ -729,6 +729,51 @@ the median of three runs, baseline / Stage 2:
 - **The 15 workers cost the baseline CPU.** At 400 subscribers it takes 138 µs a
   copy against 123 µs with 8 workers, where Stage 2's saving is 35%, not 42%. At
   1,600 the baseline with 8 workers does not keep up.
+
+**The improved baseline** (2026-12-22, artifacts
+`e2e-stage4b-2026-12-22-bf3-{w8,w10,w12,w15,fast8}-step3-s*-notrace`, scripts and
+profiles in `e2e-software-2026-12-22-setup`). Steps 1 and 2 of the
+[software plan](2026-12-10-moq-dev-relay-per-copy-cpu.md) are built, and step 3 is
+a log filter in both profiles; that plan has the saving of each. Both relays run
+the same improved binary. The baseline ran with 8 to 15 workers, and each row
+takes the fewest that kept up in all three runs. Same workload and medians of
+three as above, baseline / Stage 2:
+
+| Subscribers | Baseline workers | Relay cores, without the poller | CPU per copy, µs | Subscriber p50, ms | p90, ms | p99, ms | p99.9, ms |
+| --: | --: | --: | --: | --: | --: | --: | --: |
+| 100 | 8 | 0.33 / 0.26 | 112 / 86 | 1.56 / 1.52 | 1.88 / 1.85 | 2.29 / 2.49 | 3.6 / 4.2 |
+| 200 | 8 | 0.63 / 0.47 | 105 / 79 | 2.10 / 1.95 | 2.72 / 2.46 | 3.24 / 3.11 | 5.3 / 5.0 |
+| 400 | 8 | 1.25 / 0.91 | 104 / 76 | 3.24 / 2.52 | 4.65 / 3.51 | 5.57 / 4.78 | 12.6 / 6.8 |
+| 800 | 8 | 2.71 / 1.84 | 113 / 77 | 6.16 / 3.64 | 9.31 / 5.70 | 17.8 / 11.8 | 39.8 / 35.7 |
+| 1,600 | 10 | 6.21 / 3.71 | 129 / 77 | 11.8 / 5.77 | 17.3 / 10.2 | 24.1 / 21.8 | 43.0 / 54.5 |
+
+CPU per copy of the improved baseline by worker count, µs:
+
+| Subscribers | 8 workers | 10 | 12 | 15 |
+| --: | --: | --: | --: | --: |
+| 100 | 112 | | | 145 |
+| 200 | 105 | | | 132 |
+| 400 | 104 | | | 130 |
+| 800 | 113 | | | 137 |
+| 1,600 | 121 in one run, collapsed in the other | 129 | 137 | 148 |
+
+- **Stage 2 needs 23%, 25%, 27%, 32%, and 40% less CPU per copy** at 100 to 1,600
+  subscribers. These replace the 37–50% above, most of which compared against a
+  baseline with more workers than it needed.
+- **The worker count matters more than the fixes.** At 400 subscribers 15 workers
+  cost 25% more CPU per copy than 8; why was not measured.
+- **The fixes help Stage 2 less**, 3–5% against 15% for the baseline with 8
+  workers at 400 subscribers, since the pool skips most of the work they remove.
+- **The median latency gain holds:** 22%, 41%, and 51% lower at 400, 800, and
+  1,600. More workers bring the baseline's median down a little (5.57 ms at 800,
+  10.9 ms at 1,600, both with 15) for more CPU.
+- **p99 is lower at 800** (10.2–13.8 ms against 16.3–17.8 ms), **not at 1,600.**
+  With 15 workers the baseline's range at 800, 13.5–16.8 ms, overlaps Stage 2's.
+- **Every copy was delivered** in every run in the first table. One Stage 2 run at
+  800 logged a DPDK drop.
+- Stage 2's own split of 8 workers and 8 pool threads was not tuned the same way.
+  Fewer than 8 baseline workers were not tried, so the baseline may improve
+  further at small fan-outs.
 
 ## Effort
 

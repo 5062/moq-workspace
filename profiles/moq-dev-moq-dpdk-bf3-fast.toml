@@ -33,5 +33,6 @@ relay_qlog_args = ["--server-quic-qlog", "{qlog}"]
 relay_build = "cd \"$(git rev-parse --show-superproject-working-tree)\" && NIX_CONFIG='extra-experimental-features = nix-command flakes' nix develop --command just build-moq-dev-moq-dpdk"
 relay_graceful_stop = false
 transport_profile = "quinn"
-relay_env = { QUINN_DPDK_EAL = "-l 15 -a auxiliary:mlx5_core.sf.2 --in-memory", QUINN_DPDK_ADDR = "10.200.0.3", TOKIO_WORKER_THREADS = "8", MOQ_FANOUT_CORES = "7,8,9,10,11,12,13,14", QUINN_DPDK_TX_QUEUES = "17" }
+# RUST_LOG drops the per-connection log span, which costs about 4% of relay CPU.
+relay_env = { QUINN_DPDK_EAL = "-l 15 -a auxiliary:mlx5_core.sf.2 --in-memory", QUINN_DPDK_ADDR = "10.200.0.3", TOKIO_WORKER_THREADS = "8", RUST_LOG = "info,moq_relay::connection=warn", MOQ_FANOUT_CORES = "7,8,9,10,11,12,13,14", QUINN_DPDK_TX_QUEUES = "17" }
 relay_url = "https://10.200.0.3:{port}"
