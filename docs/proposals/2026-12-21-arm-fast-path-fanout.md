@@ -648,7 +648,8 @@ interleaved runs each at 400 subscribers, 16 KiB objects, no packet capture:
 ### 4. Evaluation — 5 days or more
 
 - [ ] 100 to 1,600 subscribers, with the software plan's relay as the
-  baseline, not today's.
+  baseline, not today's. Run against today's relay below; the software plan's
+  steps 1–3 are not built.
 - [ ] Loss at the subscribers, which moves copies back to the slow path.
 - [ ] A workload with periodic large keyframes.
 
@@ -698,6 +699,36 @@ unsettled start. Once settled, Stage 2's gain reaches the subscriber.
 
 **For the rest of Stage 4:** warm up for 15 s, and give the baseline 15 workers so
 that both relays may use the whole card.
+
+**Scaling, 100 to 1,600 subscribers** (2026-12-22, artifacts
+`e2e-stage4-2026-12-22-bf3-{baseline,fast8}-s{100,200,400,800,1600}-{1,2,3}-notrace`,
+hosts file, profile, and scripts in `e2e-stage4-2026-12-22-setup`). 16 KiB objects
+at 30 fps, a 15 s warm-up, then 20 s measured. Three rounds with the order
+alternating, all from one relay binary. The baseline is today's relay with NIC
+checksums and 15 workers; Stage 2 has 8 workers and 8 pool threads. Each cell is
+the median of three runs, baseline / Stage 2:
+
+| Subscribers | Relay cores, without the poller | CPU per copy, µs | Subscriber p50, ms | p90, ms | p99, ms | p99.9, ms |
+| --: | --: | --: | --: | --: | --: | --: |
+| 100 | 0.42 / 0.26 | 140 / 88 | 1.57 / 1.59 | 1.93 / 1.93 | 2.26 / 2.36 | 3.8 / 4.0 |
+| 200 | 0.82 / 0.49 | 137 / 82 | 2.10 / 2.02 | 2.65 / 2.52 | 3.28 / 3.18 | 5.1 / 4.8 |
+| 400 | 1.65 / 0.95 | 138 / 80 | 3.11 / 2.65 | 4.19 / 3.57 | 7.08 / 4.78 | 15.2 / 6.6 |
+| 800 | 3.53 / 1.92 | 147 / 80 | 5.18 / 3.74 | 7.54 / 5.96 | 13.5 / 12.6 | 36.7 / 36.2 |
+| 1,600 | 7.57 / 3.82 | 158 / 80 | 9.96 / 6.09 | 14.9 / 10.6 | 22.5 / 21.8 | 50.9 / 50.3 |
+
+- **Every copy was delivered in every run**, and neither relay logged a DPDK drop.
+- **Stage 2's CPU per copy stays at 80 µs from 400 subscribers up; the baseline's
+  rises from 138 to 158 µs.** Stage 2 needs 37% less CPU at 100 subscribers and
+  50% less at 1,600.
+- **Its latency gain grows with the fan-out:** the median is the same at 100
+  subscribers and 15%, 28%, and 39% lower at 400, 800, and 1,600.
+- **The tail does not improve from 800 subscribers up.** p99 and p99.9 are within
+  the spread between runs. Whether the relay or the subscriber host sets them was
+  not measured: there was no capture on the wire. At 400 the baseline's p99 varied
+  from 5.0 to 8.2 ms, so that row's gain is uncertain.
+- **The 15 workers cost the baseline CPU.** At 400 subscribers it takes 138 µs a
+  copy against 123 µs with 8 workers, where Stage 2's saving is 35%, not 42%. At
+  1,600 the baseline with 8 workers does not keep up.
 
 ## Effort
 
