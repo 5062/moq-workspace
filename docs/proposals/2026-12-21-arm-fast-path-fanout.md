@@ -560,6 +560,39 @@ object arrives. Stage 3 removes both.
 The row format is close to the 64-byte ring entry the DPA sender already
 reads, so the same grants could feed the DPA later.
 
+**Measured before building** (2026-12-22, artifacts
+`e2e-probe-2026-12-22-bf3-{fast8-1,fast8-2,nowake-1,nowake-2}-notrace`, probe in
+`e2e-probe-2026-12-22-patches`). Timers inside `write_chunks_now`, 400
+subscribers, 8 pool threads, 15 packets per copy. They add about 5 µs to the
+relay's CPU per copy, so the steps are slightly overstated. Means of two runs:
+
+| Step on the pool thread | µs per copy | With grants |
+| --- | --: | --- |
+| Wait for the connection lock | 0.2 | gone |
+| Write to the stream | 1.0 | mostly stays |
+| Reserve packet numbers, start packets | 2.6 | moves before the object |
+| Copy the payload into packets | 2.2 | stays |
+| Record the packets as sent | 6.3 | moves after the object |
+| Seal | 13.1 | stays |
+| Send through DPDK | 8.3 | stays |
+| Check timers, wake the driver | 1.4 | may go |
+| Whole call | 36.8 | |
+
+- **The lock is not a cost.** At most 0.1% of copies found it held, and the
+  median wait is 0.15 µs. Rare waits reach 0.9 ms.
+- **The bookkeeping is the most grants could take off the object's critical
+  path:** about 9 µs per copy, a quarter of the call. Over a thread's 50 copies
+  that is an estimated 0.45 ms for the last one, against a wire p99 of
+  2.4–2.9 ms. It moves the work rather than removing it, so CPU per copy should
+  not fall much.
+- **Not waking the driver makes things worse.** 98% of copies wake the
+  connection's driver, nearly all to arm the loss timer. With those wakeups
+  left out (unsafe, since a lost tail then has no timer), Tokio's CPU rose from
+  46 to 62 µs per copy. The likely reason is that the driver then runs more
+  often on fewer acknowledgements at a time; this was not checked.
+- Not measured: more than 400 subscribers, several tracks per connection, or
+  loss, any of which could make the lock busier.
+
 ### 4. Evaluation — 5 days or more
 
 - [ ] 100 to 1,600 subscribers, with the software plan's relay as the
