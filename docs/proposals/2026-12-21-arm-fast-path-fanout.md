@@ -895,12 +895,43 @@ stands in for the keyframe:
 - **Both relays drop acknowledgements at 1,600**, 10,701 to 37,191 a run on the
   baseline and about 12,000 on Stage 2, at a full receive queue. What it costs was
   not measured.
-- **Why a keyframe takes 38 ms on Stage 2 was not measured.** At the 37 µs per
-  15-packet copy timed under Stage 3, sending 100 packets to 1,600 subscribers on 8
-  threads is about 50 ms of work for each thread, so the sending itself could be the
-  limit. If it is, the quarter of it that grants would move off the critical path is
-  worth about 10 ms here, not the 0.45 ms estimated at 400 with equal objects, and
-  more pool threads would help too.
+- "What a keyframe waits for" below explains the 38 ms on Stage 2.
+
+**What a keyframe waits for** (2026-12-22, artifacts `e2e-kfwait-2026-12-22-bf3-*`,
+scripts, probe patch and drop counts in `e2e-kfwait-2026-12-22-setup`). A throwaway
+probe in quinn timed every keyframe copy the pool sent, from the first copy's start.
+At 1,600 subscribers, two runs with 8 pool threads and one with 12; at 400, one with 8:
+
+| Subscribers, pool threads | One copy's send call, ms | Last byte sent, p50 / p90, ms | Each thread's last copy starts, ms | Received, p50 / p90, ms |
+| --: | --: | --: | --: | --: |
+| 400, 8 | 0.22 | 6.4 / 11.3 | 12 | 8.7 / 13.6 |
+| 1,600, 8 | 0.22 | 25.6 / 46.4 | 50–52 | 34.6–41.9 / 56.6–64.0 |
+| 1,600, 12 | 0.23 | 18.7 / 33.2 | 34–38 | 34.1 / 66.6 |
+
+- **In the relay a keyframe waits for its turn on the thread.** 200 copies of 0.22 ms
+  each fill a pool thread for about 50 ms. The connection lock costs at most 0.05 ms
+  at p99.
+- **The congestion window is not the limit.** It let at least 99.9% of the copies out
+  whole with 8 threads and 99.3% with 12. The rest had windows of 9–125 KB, as after
+  loss, and mostly took 25–120 ms more.
+- **More threads send sooner, but keyframes do not arrive sooner.** Without the probe,
+  10 and 12 threads gave a keyframe p50 of 34–40 ms and a p99 of 113–128 ms, against
+  38–41 and 73–120 ms with 8. Other objects' p50 fell from 4.0 to 3.2 ms with 12. CPU
+  per copy did not change at 1,600; at 400 it rose from 83 to 98 µs (one run).
+- **So something after the relay's send limits delivery, probably the subscriber
+  host.** Its 100 Gb/s port dropped packets for want of a receive buffer (ring of 1,024,
+  8,192 possible) in 1 of 37 seconds with 8 threads and 6 of 37 with 12, up to 23,000 a
+  second, and never with equal objects or at 400. That fits the worse p99 with more
+  threads. It does not explain the median; a slow receive path would, but no capture
+  has shown it. Stage 2's keyframe latencies at 1,600 are therefore upper bounds.
+- **The baseline's failure at 1,600 is its own.** Three more runs counted the drops: with
+  10 workers it collapsed in one and lagged in one with none dropped, and with 15 it
+  fell behind with drops in a single second. That makes 2 collapses in 5 runs at 10
+  workers and none of 4 keeping up at 15.
+- **This does not make the case for grants.** They could move about a quarter of each
+  copy off the critical path. Going from 8 to 12 threads cut the relay's own time by
+  about as much (p50 25.6 to 18.7 ms), costs no new design, and gained subscribers
+  nothing in this setup.
 
 ## Effort
 
