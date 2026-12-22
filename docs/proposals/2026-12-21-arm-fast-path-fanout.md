@@ -1,8 +1,8 @@
 # A fast path for fan-out on the BlueField-3 Arm cores
 
-Status: proposed plan. No code has changed. Effort figures are estimates in
-working days; the gains are arithmetic on earlier measurements until Stage 2
-measures the relay.
+Status: Stages 0–2 are built. Stage 2 passes its gate when timed on the wire
+without tracing, and failed it traced. Stages 3 and 4 are not started. Effort
+figures are estimates in working days.
 
 ## Objective
 
@@ -177,8 +177,8 @@ number.
   feature, which already requires the workspace's forks.
 - [x] One owner per subscriber. `Publisher::run_group` parks while its
   subscriber is in the table and takes it back when a write comes up short,
-  the subscriber falls behind, or the stream closes. Group opening, catch-up,
-  and cancellation stay in `run_group`. It parks only at the live edge of an
+  the subscriber falls behind, or the stream closes. Catch-up and cancellation
+  stay in `run_group`; the pool opens the next group's stream when it can. It parks only at the live edge of an
   open-ended slice. After a short write it sends the rest itself and keeps
   the stream for the rest of the group. A cancelled `run_group` drops its
   hand-back slot, and the pool then drops the stream, which resets it.
@@ -198,7 +198,9 @@ number.
   process.
 - [x] Gate at 400 subscribers: p99 forwarding latency at most half the
   baseline, and worker CPU per copy at most 70% of it. Record the result
-  either way. **Failed on latency on 2026-12-21; CPU passed by 1 µs.**
+  either way. **Failed on latency on 2026-12-21, traced; CPU passed by 1 µs.
+  Passed on both on 2026-12-22, untraced and timed on the wire, once the pool
+  started the groups too.**
 
 #### Gate (2026-12-21)
 
@@ -446,8 +448,38 @@ capture drops.
   about 28 ms late and another 320 of them about 17 ms late, and now and then
   one pool thread's 50 copies are late together. The cause is not known.
 
-The next change is to open each group's streams before its first object
-arrives.
+**Group starts on the pool** (2026-12-22, moq-dev `86dd5aa2`, artifacts
+`e2e-wire-2026-12-22-bf3-starts-{baseline,fast8}-{1,2}-notrace`). A publisher
+at the live edge now parks for the group to come. Creating the group moves
+everything parked into its table, and the pool opens each stream and sends the
+group header with the first object. The streams are not opened before the group
+exists: a peer reads each new stream's type before it accepts the next, so an
+idle one would hold up every other. Same measure as above, two runs of each
+relay, alternating:
+
+| | Baseline | Stage 2 | Mark (half the baseline) |
+| --- | --- | --- | --- |
+| Wire p50 | 2.95, 2.94 ms | 1.20, 1.19 ms | |
+| Wire p90 | 5.04, 4.99 ms | 1.89, 1.89 ms | |
+| Wire p99 | 5.94, 5.81 ms | 2.65, 2.64 ms | ≤ 2.90 ms, **passed** |
+| Wire p99, each group's first object | 7.32, 6.86 ms | 3.87, 3.08 ms | |
+| Wire p99.9 | 7.01, 6.55 ms | 14.4, 5.08 ms | |
+| Subscriber's own p99 | 7.41, 7.41 ms | 7.47, 7.34 ms | |
+| Worker CPU per copy | 125, 124 µs | 84, 82 µs | ≤ 86 µs, passed |
+
+- **Stage 2 passes on the wire at 400 subscribers**, on both marks and in both
+  runs, by about 9% on p99 and 2–5% on CPU. The traced gate above failed and
+  was not repeated; tracing makes the pool's copies dearer.
+- **Subscribers do not see it yet.** The subscriber process's own p99 is the
+  same for both relays.
+- **What is left in p99** is each group's first object (median 1.8–1.9 ms
+  against 1.18 ms) and the one half a period later (1.7 ms), which was slow
+  before this change too. Neither has been explained.
+- **The rare stalls remain.** In the first run one object reached all 400
+  subscribers about 15 ms late, right after 128 copies of the object before it
+  came about 32 ms late or more. 37 of those fell outside the script's 33.3 ms
+  window, so they are missing from its percentiles; they are too few to move
+  p99.
 
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
