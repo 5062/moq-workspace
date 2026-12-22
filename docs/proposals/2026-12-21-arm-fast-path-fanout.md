@@ -475,7 +475,7 @@ relay, alternating:
 - **What is left in p99** is each group's first object (median 1.8–1.9 ms
   against 1.18 ms) and the one half a period later (1.7 ms), which was slow
   before this change too. Neither has been explained.
-- **The rare stalls remain**, explained below. In the first run one object reached all 400
+- **The rare stalls remain** in these runs; they are explained and fixed below. In the first run one object reached all 400
   subscribers about 15 ms late, right after 128 copies of the object before it
   came about 32 ms late or more. 37 of those fell outside the script's 33.3 ms
   window, so they are missing from its percentiles; they are too few to move
@@ -516,9 +516,27 @@ During a stall every sending thread and the poller run flat out for up to
   when one of the card's own daemons (`mlxlink_ext`, `clx`) lands on its core.
   That delays its 50 subscribers, not all 400. Keeping other tasks off the
   pool's cores would need a change to the card's configuration.
-- **Not done.** The pool's handler is a launch setting in these runs only. The
-  fix belongs in the Quinn fork's DPDK socket, whose senders are ordinary
-  threads. It has not been timed on the wire.
+
+**With the fix** (2026-12-22, quinn `ba573998`, artifacts
+`e2e-wire-2026-12-22-bf3-rts-{baseline-1,baseline-2,fast8-1,fast8-2,fast8-3,fast8-4}-notrace`).
+The DPDK socket now always creates its pool with `ring_mt_rts`, for both relays.
+Wire captures as above, two baseline and four Stage 2 runs, unsampled:
+
+| | Baseline | Stage 2 | Mark |
+| --- | --- | --- | --- |
+| Wire p50 | 2.93, 2.94 ms | 1.18, 1.18, 1.19, 1.18 ms | |
+| Wire p99 | 5.81, 5.84 ms | 2.42, 2.66, 2.90, 2.43 ms | ≤ 2.90 ms, **passed** |
+| Wire p99.9 | 6.68, 6.79 ms | 3.36, 4.57, 4.28, 3.34 ms | |
+| Wire max | 8.31, 7.89 ms | 6.57, 5.96, 7.95, 5.34 ms | |
+| Worker CPU per copy | 123, 124 µs | 81, 80, 81, 81 µs | ≤ 86 µs, passed |
+
+- **The long stalls are gone.** In about 1.0 million copies none took 8 ms,
+  where the three runs before the fix had maxima of 12 to over 33 ms. p99.9 is
+  now below the baseline's.
+- **One run passes p99 by a hair**: 2.897 ms against 2.903 ms. Its slow copies
+  are group starts and scattered objects that took 3–8 ms, not one long stall. Why
+  that run had more of them is not known.
+- **The baseline is unchanged** by the new pool.
 
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
