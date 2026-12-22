@@ -33,6 +33,8 @@ The peers are a fixture and a baseline, never a comparison row.
   copies of every group without the runner needing `N` hosts. Each session binds its
   own QUIC endpoint and UDP port, so the relay sees `N` distinct peers rather than one
   socket, and `--client-bind` must leave the port at 0 when `N` is above 1.
+  The sessions are dealt out to as many tokio runtimes as the host has CPUs, so
+  that they do not wait for one shared I/O poller when every copy lands at once.
 
 The peers are built from `moq-net`, so the client's MoQ codec is moq-dev's
 implementation. That is what makes it a usable constant, and it is also why a result

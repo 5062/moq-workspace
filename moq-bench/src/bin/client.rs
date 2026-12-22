@@ -7,7 +7,7 @@
 //! every run. `--connections` opens several such sessions from one process, which is
 //! how a run gets several independent subscribers without several peers. Each session
 //! binds its own QUIC endpoint, so it has its own UDP port and endpoint driver just as
-//! a separate peer would.
+//! a separate peer would, and no session waits on another's runtime.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,10 +17,17 @@ use clap::Parser;
 use moq_bench::object::TRACK;
 use moq_bench::stats::Stats;
 use moq_bench::{Shape, install_crypto, publish, raise_open_file_limit, subscribe, versions};
+use moq_native::jemalloc::tikv_jemallocator::Jemalloc;
 use moq_net::Origin;
 use moq_net::announce;
 use moq_net::broadcast;
+use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
+
+// With glibc's allocator the receiving threads stall together, by tens of milliseconds at
+// 1,600 connections, which would be measured as the relay's latency.
+#[global_allocator]
+static ALLOC: Jemalloc = Jemalloc;
 
 #[derive(Parser)]
 #[command(version, about = "Reference MoQ client for trace measurements")]
@@ -125,6 +132,10 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| format!("{:x}", std::process::id()));
 
+    let runtimes = runtimes(
+        args.connections,
+        std::thread::available_parallelism()?.get(),
+    )?;
     let mut sessions = JoinSet::new();
     for index in 0..args.connections {
         let session = Session {
@@ -139,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
             stats: stats.clone(),
         };
         let delay = startup_delay(args.startup, index, args.connections);
-        sessions.spawn(async move {
+        let session = async move {
             tokio::time::sleep(delay).await;
             if let Err(err) = drive(session).await {
                 // A client that cannot run its workload has to fail the run loudly.
@@ -148,7 +159,9 @@ async fn main() -> anyhow::Result<()> {
                 tracing::error!(connection = index, %err, "session failed");
                 std::process::exit(1);
             }
-        });
+        };
+        let runtime = &runtimes[index as usize % runtimes.len()];
+        sessions.spawn_on(session, runtime.handle());
     }
 
     tokio::select! {
@@ -165,7 +178,25 @@ async fn main() -> anyhow::Result<()> {
     if std::env::var_os("MOQ_BENCH_DELIVERY").is_some() {
         stats.report_delivery();
     }
+    // Dropping a runtime waits for its threads, which async code may not do.
+    runtimes.into_iter().for_each(Runtime::shutdown_background);
     Ok(())
+}
+
+/// Build the runtimes the sessions are dealt out to, sharing `cpus` workers.
+///
+/// A runtime has one I/O poller, so sessions that all receive at once wait for it in
+/// turn, and that wait would be measured as the relay's latency.
+fn runtimes(connections: u64, cpus: usize) -> std::io::Result<Vec<Runtime>> {
+    let count = usize::try_from(connections).map_or(cpus, |connections| connections.min(cpus));
+    (0..count)
+        .map(|_| {
+            Builder::new_multi_thread()
+                .worker_threads(cpus / count)
+                .enable_all()
+                .build()
+        })
+        .collect()
 }
 
 /// Delay before session `index` starts, spreading `startup` evenly across the ramp.
@@ -275,6 +306,18 @@ async fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lone session keeps every worker, and many never get more workers than CPUs.
+    #[test]
+    fn runtimes_share_the_cpus() {
+        for (connections, cpus, count, workers) in [(1, 4, 1, 4), (3, 4, 3, 1), (9, 4, 4, 1)] {
+            let runtimes = runtimes(connections, cpus).unwrap();
+            assert_eq!(runtimes.len(), count);
+            for runtime in runtimes {
+                assert_eq!(runtime.metrics().num_workers(), workers);
+            }
+        }
+    }
 
     /// The ramp spreads sessions evenly and never delays a lone session, which is
     /// what keeps the default single-connection run identical to no ramp at all.

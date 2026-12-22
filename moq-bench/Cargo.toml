@@ -34,6 +34,7 @@ humantime = "2.3"
 libc = "0.2"
 moq-native = { version = "0.19.19", git = "https://github.com/5062/moq", branch = "moq-trace", default-features = false, features = [
     "aws-lc-rs",
+    "jemalloc",
     "quinn",
 ] }
 moq-net = { version = "0.2.22", git = "https://github.com/5062/moq", branch = "moq-trace" }
