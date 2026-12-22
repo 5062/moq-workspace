@@ -2,7 +2,8 @@
 
 Status: Stages 0–2 are built. Stage 2 passes its gate when timed on the wire
 without tracing, and failed it traced. Stage 3 is not started; Stage 4 has its
-scaling runs, against an improved baseline. Effort figures are estimates in working days.
+scaling runs: 22–41% less relay CPU per copy than an improved baseline, and a
+20–41% lower p99 at the subscriber. Effort figures are estimates in working days.
 
 ## Objective
 
@@ -648,7 +649,8 @@ interleaved runs each at 400 subscribers, 16 KiB objects, no packet capture:
 ### 4. Evaluation — 5 days or more
 
 - [x] 100 to 1,600 subscribers, with the software plan's relay as the
-  baseline, not today's. Both are below; "The improved baseline" is the result.
+  baseline, not today's. Three rounds are below; "With the fixed subscriber" is
+  the result.
 - [ ] Loss at the subscribers, which moves copies back to the slow path.
 - [ ] A workload with periodic large keyframes.
 
@@ -811,7 +813,50 @@ last packet at the subscriber host. Two runs each:
   30 and 64 of the 1,600. Why was not looked into.
 
 The subscriber's p99 therefore cannot judge the relay at 1,600 subscribers, as at
-400. Compare tails on the wire until the bench subscriber is fixed.
+400. The next section fixes it.
+
+**With the fixed subscriber** (2026-12-22, artifacts
+`e2e-stage4c-2026-12-22-bf3-{w8,w10,fast8}-s*-notrace`, scripts in
+`e2e-shard-2026-12-22-setup`). The bench client added most of the tail itself, in
+two ways. Medians at 1,600 subscribers on Stage 2, from
+`e2e-alloc-2026-12-22-bf3-*` and the runs above:
+
+| Bench client | p50, ms | p99, ms | Runs |
+| --- | --: | --: | --: |
+| glibc's allocator, one tokio runtime | 5.8 | 22 | 3 |
+| glibc's allocator, a runtime per CPU | 4.6–4.8 | 28–889 | 2 |
+| jemalloc, one tokio runtime | 5.6 | 14–15 | 2 |
+| jemalloc, a runtime per CPU | 4.6 | 12 | 4 |
+| On the wire, for comparison | 4.2 | 11 | 2 |
+
+With glibc's allocator the client's threads stalled together by 50 ms and more
+every few seconds. Why is not known: keeping glibc from returning memory did not
+stop it, and jemalloc causes more page faults and TLB shootdowns, not fewer. The
+client now uses jemalloc and deals its connections out to a runtime per CPU.
+
+The whole comparison again, with the relays, workload, and worker counts of "The
+improved baseline". Medians of three, baseline / Stage 2:
+
+| Subscribers | Baseline workers | Relay cores, without the poller | CPU per copy, µs | Subscriber p50, ms | p90, ms | p99, ms | p99.9, ms |
+| --: | --: | --: | --: | --: | --: | --: | --: |
+| 100 | 8 | 0.32 / 0.25 | 107 / 84 | 1.29 / 1.02 | 1.65 / 1.23 | 1.90 / 1.52 | 2.1 / 4.1 |
+| 200 | 8 | 0.62 / 0.47 | 103 / 79 | 1.87 / 1.26 | 2.59 / 1.61 | 2.98 / 1.95 | 3.4 / 2.3 |
+| 400 | 8 | 1.27 / 0.95 | 105 / 80 | 3.05 / 1.72 | 4.59 / 2.39 | 5.37 / 3.38 | 6.4 / 6.1 |
+| 800 | 8 | 2.71 / 1.96 | 113 / 82 | 5.77 / 2.69 | 8.78 / 4.13 | 9.96 / 6.09 | 12.2 / 13.0 |
+| 1,600 | 10 | 6.19 / 3.66 | 129 / 76 | 11.0 / 4.59 | 16.0 / 7.47 | 19.7 / 11.7 | 25.4 / 23.3 |
+
+- **Stage 2 lowers the subscriber's p99 at every size**, by 20%, 35%, 37%, 39%, and
+  41% from 100 to 1,600 subscribers, and no two runs of the relays overlap. The
+  median is 21% to 58% lower.
+- **It needs 22%, 23%, 24%, 28%, and 41% less CPU per copy.** At 400 and 800 that is
+  3–4 points less than with the old client, because Stage 2 itself costs 5–7% more
+  there. Why was not looked into.
+- **p99.9 is not better**: worse at 100 subscribers, the same from 400 up.
+- **No group was cut short in any run.** Four of the six runs at 1,600 logged one
+  burst of 869 to 4,545 packets from the subscribers dropped at a full receive
+  queue in the relay (`rx_inbox_full`). Such bursts were rare with the old client.
+- These replace the subscriber latencies in the sections above, all taken with the
+  old client. Their wire times and CPU stand.
 
 ## Effort
 
