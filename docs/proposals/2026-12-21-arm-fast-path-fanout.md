@@ -344,23 +344,12 @@ copy was delivered in both runs.
 | Subscriber process | 2.61 cores, busiest thread 0.05 | 2.85 cores, busiest thread 0.03 |
 | Relay process | 2.47 cores | 1.99 cores |
 
-- **The subscriber is not the limit.** It uses under 3 of winterfell01's 192
+- **The subscriber is not short of CPU on average.** It uses under 3 of winterfell01's 192
   cores, spread over its threads, and each session has its own socket and
   port, which the NIC's receive hash spreads over queues.
-- **What grows looks like one serial path for every packet the relay
-  sends.** Latency spreads evenly from the 1.3 ms floor to about 7.4 ms in
-  both relays, as if each object's 400 copies (about 6.8 MB, 4,800 packets)
-  leave one after another at about 1.3 µs a packet, or 7–8 Gbit/s. Eight
-  pool threads sending in parallel do not shorten it, so it sits after the
-  relay's own send. The card's software switch is the first suspect: the
-  SF's representor `en3f0pf0sf0` has counted 529 million received packets,
-  and if those flows are not offloaded, OVS forwards each packet in the Arm
-  kernel, which the relay's CPU figures do not include. Checking needs root
-  on the card (`ovs-appctl dpctl/dump-flows type=offloaded`, or softirq time
-  in `/proc/stat` across a run).
-- **If that holds, neither relay is measured here.** The gate would need the
-  switch path offloaded, or the relay on the physical port, before latency
-  says anything about the fan-out.
+- **Latency spreads evenly** from the 1.3 ms floor to about 7.4 ms in both
+  relays. That first read as one serial path behind the relay's send, with
+  the card's switch as the suspect. Both readings were wrong (below).
 
 **The switch is ruled out** (artifacts
 `e2e-switch-2026-12-21-bf3-baseline-notrace`, the baseline at 400
@@ -375,11 +364,38 @@ baseline, sends blocked on pacing 3,718 times and on the congestion window
 1,620 times in 22 s, all on 29 of the 400 connections: about 2% of copies,
 not the even spread every connection shows.
 
-What is left is shared by both relays and grows with subscribers: the
-relay's one DPDK poller, which receives every acknowledgement (and in the
-baseline sends every packet), and the subscriber host's kernel receive,
-whose softirq time is not in the subscriber process's CPU. Softirq per core
-on winterfell01 across one run tells the second apart without root.
+**Nor is it the subscriber host's kernel receive** (artifacts
+`e2e-softirq-2026-12-22-bf3-baseline-notrace`, p99 7.54 ms, every copy
+delivered). Sampled every second, winterfell01's softirq time totalled at
+most 0.16 cores, no core passed about 2% during the measured window, and no
+core took more than 3% of the receive work. One core handling every
+burst would average about 20% (6 ms, 30 times a second).
+
+**The baseline's latency is its workers' CPU time.** An object reaches all
+400 subscribers at once, and the relay's 8 tokio workers share the work:
+
+| Baseline, 400 subscribers | Busy per worker per object | Predicted p99 | Measured p99 |
+| --- | --- | --- | --- |
+| Untraced, end to end | 6.2 ms | 7.5 ms with the 1.3 ms floor | 7.3–7.5 ms |
+| Traced, relay only | 10.8 ms | 10.8 ms | 9.95 ms |
+
+No shared serial path is needed: the DPDK socket sends on the calling
+thread, on that thread's own NIC queue.
+
+**Stage 2 is not explained.** Per object, untraced, each pool thread is busy
+1.8 ms and each tokio worker 2.4 ms. With the floor that predicts a p99
+between 3.2 ms (the pool alone) and 5.4 ms (one after the other), against
+7.4–7.6 ms measured, so its match with the baseline is a coincidence. The
+relay logged no DPDK drops. Two candidates:
+
+- The pool and the tokio workers get in each other's way. The workers are not
+  pinned, so they can run on the pool's cores, and both take the connection
+  locks while acknowledgements arrive.
+- The subscriber process needs about 90 ms of CPU per object, across its
+  threads. Its average load is low, but that does not show how fast it
+  spreads a burst.
+
+Keeping the tokio workers off cores 7-14 in one untraced run tests the first.
 
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
