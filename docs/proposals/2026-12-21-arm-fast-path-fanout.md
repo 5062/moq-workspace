@@ -475,11 +475,50 @@ relay, alternating:
 - **What is left in p99** is each group's first object (median 1.8–1.9 ms
   against 1.18 ms) and the one half a period later (1.7 ms), which was slow
   before this change too. Neither has been explained.
-- **The rare stalls remain.** In the first run one object reached all 400
+- **The rare stalls remain**, explained below. In the first run one object reached all 400
   subscribers about 15 ms late, right after 128 copies of the object before it
   came about 32 ms late or more. 37 of those fell outside the script's 33.3 ms
   window, so they are missing from its percentiles; they are too few to move
   p99.
+
+**The rare stalls: DPDK's mbuf pool** (2026-12-22, artifacts
+`e2e-stall-2026-12-22-bf3-{baseline-3,fast8-3,fast8-4,rts-1,rts-2}-notrace` and
+`dpdk-pool-preemption-2026-12-22`). A sampler on the card read each thread's
+run time, wait for a core, and core from `/proc`, about once a millisecond.
+During a stall every sending thread and the poller run flat out for up to
+77 ms: they spin.
+
+- **Cause.** All sending threads take mbufs from one `rte_mempool`, whose
+  default handler (`ring_mp_mc`) assumes that no thread is preempted while it
+  uses the ring; the others spin until it finishes. A tokio worker that shares
+  a core with a pinned pool thread breaks that: whichever is preempted inside
+  the ring waits out a 3 ms time slice, often several, while all the rest
+  spin. The baseline has no pinned threads, and none of its threads waited
+  2 ms for a core.
+- **Test.** The same relay with DPDK's preemption-tolerant ring
+  (`--mbuf-pool-ops-name=ring_mt_rts` in `QUINN_DPDK_EAL`), nothing else
+  changed:
+
+  | 400 subscribers, sampled | Default pool (two runs) | `ring_mt_rts` (two runs) | Baseline |
+  | --- | --- | --- | --- |
+  | Episodes of 4 ms or more with 12 or more cores busy | 3, 3 | 0, 0 | |
+  | Longest episode | 55, 77 ms | none | |
+  | Subscriber's own p99.9 | 37.8, 55.1 ms | 8.8, 8.4 ms | 7.9 ms |
+  | Subscriber's own max | 57, 80 ms | 18, 14 ms | 8.2 ms |
+  | Worker CPU per copy | 88, 89 µs | 80, 81 µs | 124 µs |
+
+  The sampler makes the stalls more frequent; unsampled runs of the default
+  pool had a p99.9 of 8.3–19 ms by the same histogram. The mechanism also
+  reproduces without the relay: six threads on four cores finish under 50,000
+  allocations in 10 s with the default ring and 35 million with
+  `ring_mt_rts`. With a core per thread the two are within 10%.
+- **What remains.** A pool thread still waits up to 10 ms, a few times a run,
+  when one of the card's own daemons (`mlxlink_ext`, `clx`) lands on its core.
+  That delays its 50 subscribers, not all 400. Keeping other tasks off the
+  pool's cores would need a change to the card's configuration.
+- **Not done.** The pool's handler is a launch setting in these runs only. The
+  fix belongs in the Quinn fork's DPDK socket, whose senders are ordinary
+  threads. It has not been timed on the wire.
 
 Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
