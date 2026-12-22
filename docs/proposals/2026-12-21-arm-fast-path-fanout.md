@@ -651,8 +651,9 @@ interleaved runs each at 400 subscribers, 16 KiB objects, no packet capture:
 - [x] 100 to 1,600 subscribers, with the software plan's relay as the
   baseline, not today's. Three rounds are below; "With the fixed subscriber" is
   the result.
-- [ ] Loss at the subscribers, which moves copies back to the slow path.
-- [ ] A workload with periodic large keyframes.
+- [ ] Loss at the subscribers, which moves copies back to the slow path. Set
+  aside for now.
+- [x] A workload with periodic large keyframes. "Large keyframes" below.
 
 **1,600 subscribers** (2026-12-22, artifacts
 `e2e-scale-2026-12-22-bf3-s1600-{warm-fast8-1,warm-baseline-1,warm-baseline-2,warm-baseline-w15-1,warm-baseline-w15-2,g5-fast8-1}-notrace`,
@@ -857,6 +858,49 @@ improved baseline". Medians of three, baseline / Stage 2:
   queue in the relay (`rx_inbox_full`). Such bursts were rare with the old client.
 - These replace the subscriber latencies in the sections above, all taken with the
   old client. Their wire times and CPU stand.
+
+**Large keyframes** (2026-12-22, artifacts
+`e2e-keyframe-2026-12-22-bf3-{w8,w10,w15,fast8}-{kf,flat}-s*-notrace`, scripts in
+`e2e-keyframe-2026-12-22-setup`). Each group opens with a 126,030-byte keyframe and
+29 objects of 12,603 bytes follow, ten to one at the byte rate of the 16 KiB runs.
+`moq-trace bench --keyframe-size` sets it, and the subscriber times keyframes apart
+from the rest. Otherwise as above. Medians of three, baseline / Stage 2:
+
+| Subscribers | Baseline workers | CPU per copy, µs | Keyframe p50, ms | Keyframe p99, ms | Other objects p50, ms | Other objects p99, ms |
+| --: | --: | --: | --: | --: | --: | --: |
+| 100 | 8 | 110 / 85 | 5.5 / 3.7 | 9.2 / 5.8 | 1.16 / 0.83 | 1.8 / 1.3 |
+| 400 | 8 | 112 / 83 | 23.9 / 8.7 | 41.9 / 15.1 | 2.82 / 1.29 | 5.6 / 2.4 |
+| 1,600 | does not keep up | – / 78 | – / 38.3 | – / 81.8 | – / 3.96 | – / 35.7 |
+
+The same with every object 16 KiB, one run each, where the first object of a group
+stands in for the keyframe:
+
+| Subscribers | Baseline workers | First object p50, ms | p99, ms | Other objects p50, ms | p99, ms |
+| --: | --: | --: | --: | --: | --: |
+| 100 | 8 | 1.49 / 1.29 | 2.1 / 1.8 | 1.26 / 1.00 | 1.8 / 1.4 |
+| 400 | 8 | 3.57 / 2.46 | 6.8 / 5.2 | 3.01 / 1.70 | 5.1 / 3.1 |
+| 1,600 | 10 | 12.7 / 9.0 | 27.0 / 25.2 | 11.3 / 4.5 | 22.3 / 9.7 |
+
+- **At 1,600 subscribers only Stage 2 keeps up.** It delivered 47,917–47,999 of the
+  48,000 copies due a second in all three runs. The baseline with 10 workers
+  collapsed in one run (10,472 a second) and lagged in two (47,839 and 47,853, with
+  a keyframe p50 of 127 ms and p99 of about 300 ms). With 15 workers it fell behind
+  in all three (14,525–44,595).
+- **Its keyframe latency is lower at 100 and 400**, by 32% and 64% at the median and
+  37% and 64% at p99, with no overlap between runs. The gap is much wider than for
+  equal objects.
+- **A keyframe also delays the objects behind it at 1,600.** Their p99 on Stage 2 is
+  36 ms against 9.7 ms without keyframes; at 400 it is no worse.
+- **CPU per copy hardly changes**: 23% and 26% less than the baseline at 100 and 400.
+- **Both relays drop acknowledgements at 1,600**, 10,701 to 37,191 a run on the
+  baseline and about 12,000 on Stage 2, at a full receive queue. What it costs was
+  not measured.
+- **Why a keyframe takes 38 ms on Stage 2 was not measured.** At the 37 µs per
+  15-packet copy timed under Stage 3, sending 100 packets to 1,600 subscribers on 8
+  threads is about 50 ms of work for each thread, so the sending itself could be the
+  limit. If it is, the quarter of it that grants would move off the critical path is
+  worth about 10 ms here, not the 0.45 ms estimated at 400 with equal objects, and
+  more pool threads would help too.
 
 ## Effort
 
