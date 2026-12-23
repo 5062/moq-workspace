@@ -881,7 +881,8 @@ stands in for the keyframe:
 | 400 | 8 | 3.57 / 2.46 | 6.8 / 5.2 | 3.01 / 1.70 | 5.1 / 3.1 |
 | 1,600 | 10 | 12.7 / 9.0 | 27.0 / 25.2 | 11.3 / 4.5 | 22.3 / 9.7 |
 
-- **At 1,600 subscribers only Stage 2 keeps up.** It delivered 47,917–47,999 of the
+- **At 1,600 subscribers only Stage 2 keeps up**, until the baseline receives on a
+  thread of its own ("Why the publisher waits" below). Stage 2 delivered 47,917–47,999 of the
   48,000 copies due a second in all three runs. The baseline with 10 workers
   collapsed in one run (10,472 a second) and lagged in two (47,839 and 47,853, with
   a keyframe p50 of 127 ms and p99 of about 300 ms). With 15 workers it fell behind
@@ -922,7 +923,7 @@ At 1,600 subscribers, two runs with 8 pool threads and one with 12; at 400, one 
 - **The subscriber host drops packets in some keyframes.** Its port ran out of receive
   buffers in 1 of 37 seconds with 8 threads and 6 of 37 with 12, up to 23,000 packets a
   second, and never with equal objects or at 400.
-- **The baseline's failure at 1,600 is its own.** Three more runs counted the drops: with
+- **The subscriber host does not cause the baseline's failure at 1,600.** Three more runs counted the drops: with
   10 workers it collapsed in one and lagged in one with none dropped, and with 15 it
   fell behind with drops in a single second. That makes 2 collapses in 5 runs at 10
   workers and none of 4 keeping up at 15.
@@ -951,8 +952,7 @@ was whole in the kernel. Medians in ms, one row per capture:
   them 3–8 ms apart. The keyframe reaches the relay 7–14 ms late in five of the six
   captures. The pool starts on a frame only once it is complete, so every copy waits.
 - **The baseline's one capture at 1,600 shows no such wait**: the publisher's window took
-  the whole keyframe at once. So Stage 2 may cause it, for example by acknowledging the
-  publisher late. That was not looked into, and one capture does not settle it.
+  the whole keyframe at once. "Why the publisher waits" below looks into it.
 - **The subscriber host adds 1–2 ms with 8 threads and 4–5 ms with 12**, so it does start
   to fall behind at 12.
 - **A larger ring stops the drops.** With 8,192 there were none in nine runs. Without
@@ -964,6 +964,48 @@ was whole in the kernel. Medians in ms, one row per capture:
 - **Grants are worth more here than estimated at 400, but come third.** A quarter off
   each send call would take an estimated 7 ms off the median keyframe at 1,600. More
   threads gain about as much with a setting, and the publisher's wait costs up to 14 ms.
+
+**Why the publisher waits** (2026-12-23, artifacts `e2e-pubwait-2026-12-23-bf3-*`, probe,
+experiment and scripts in `e2e-pubwait-2026-12-23-setup`). A throwaway probe followed the
+publisher's packets through the relay at 1,600 subscribers with large keyframes. One task,
+quinn's endpoint driver, empties the receive queue (8,192 packets) for every connection,
+as one of the thousands of tasks on the Tokio workers.
+
+- **The endpoint driver does not get its turn.** In Stage 2, from 2 to 8 ms after a
+  keyframe's first packet, it ran 6–13% of the time while the queue grew from about 360
+  to 700 packets. The publisher's packets waited there for up to 9 ms, so their
+  acknowledgements were late and the publisher's window stayed shut. What fills the
+  workers was not measured; connection drivers take only about 1 of the 8.
+- **The baseline has it worse, but later.** Its queue passes 4,000 packets 30 ms after a
+  keyframe. Once it is full, acknowledgements are dropped.
+
+An experiment gave the endpoint driver a thread of its own in both relays. Same binary,
+large keyframes, 1,600 subscribers, one row per run:
+
+| Relay | Receives on | Copies/s of 48,000 | CPU per copy, µs | Keyframe p50 / p99, ms | Other objects p50 / p99, ms |
+| --- | --- | --: | --: | --: | --: |
+| Baseline, 10 workers | Tokio workers | 47,755 | 146 | 82.8 / 340 | 14.4 / 226 |
+| Baseline, 10 workers | Tokio workers | 10,055 | collapsed | – | – |
+| Baseline, 10 workers | its own thread | 47,872 | 124 | 75.5 / 125 | 10.8 / 51 |
+| Baseline, 10 workers | its own thread | 47,978 | 125 | 76.6 / 127 | 10.8 / 63 |
+| Baseline, 10 workers | its own thread | 48,142 | 124 | 75.5 / 124 | 10.8 / 53 |
+| Stage 2 | Tokio workers | 47,943 | 79 | 41.4 / 108 | 4.0 / 39 |
+| Stage 2 | Tokio workers | 48,001 | 78 | 33.3 / 67 | 4.0 / 32 |
+| Stage 2 | its own thread | 47,996 | 87 | 38.3 / 91 | 4.2 / 31 |
+| Stage 2 | its own thread | 47,998 | 83 | 32.0 / 84 | 4.1 / 26 |
+
+- **The baseline stops collapsing**: no dropped packets and full delivery in three runs of
+  three, and 13% less CPU per copy than its runs that kept up. Its collapse at 1,600 was
+  this starvation, not a limit of the ordinary path, so it must not count for Stage 2.
+- **Stage 2 still leads**, by about half at the keyframe median (32–38 against 76 ms) and
+  about 30% in CPU per copy (83–87 against 124 µs), less than the 45% taken from the
+  baseline without the thread.
+- **It does not clearly help Stage 2.** The queue wait falls below 0.5 ms, but the
+  publisher's connection then waits up to 7 ms for its own turn on a worker, and one of
+  the two runs still shows the publisher's pauses. Keyframe times stay within the spread
+  between runs, and CPU per copy rises by about 8%.
+- **The comparisons at 1,600 need repeating** with the thread in both relays, and the
+  smaller sizes checking.
 
 ## Effort
 
