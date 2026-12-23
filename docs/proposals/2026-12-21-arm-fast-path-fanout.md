@@ -2,8 +2,9 @@
 
 Status: Stages 0–2 are built. Stage 2 passes its gate when timed on the wire
 without tracing, and failed it traced. Stage 3 is not started; Stage 4 has its
-scaling runs: 22–41% less relay CPU per copy than an improved baseline, and a
-20–41% lower p99 at the subscriber. Effort figures are estimates in working days.
+scaling and keyframe runs ("With the receive thread"): at 8 workers each, 21–28%
+less relay CPU per copy than the improved baseline and a 23–43% lower p99 for equal
+objects. Effort figures are estimates in working days.
 
 ## Objective
 
@@ -649,11 +650,11 @@ interleaved runs each at 400 subscribers, 16 KiB objects, no packet capture:
 ### 4. Evaluation — 5 days or more
 
 - [x] 100 to 1,600 subscribers, with the software plan's relay as the
-  baseline, not today's. Three rounds are below; "With the fixed subscriber" is
-  the result.
+  baseline, not today's. "With the receive thread" below is the result; the rounds
+  before it had a slower subscriber or a starved receive task.
 - [ ] Loss at the subscribers, which moves copies back to the slow path. Set
   aside for now.
-- [x] A workload with periodic large keyframes. "Large keyframes" below.
+- [x] A workload with periodic large keyframes. "With the receive thread" below.
 
 **1,600 subscribers** (2026-12-22, artifacts
 `e2e-scale-2026-12-22-bf3-s1600-{warm-fast8-1,warm-baseline-1,warm-baseline-2,warm-baseline-w15-1,warm-baseline-w15-2,g5-fast8-1}-notrace`,
@@ -1004,8 +1005,48 @@ large keyframes, 1,600 subscribers, one row per run:
   publisher's connection then waits up to 7 ms for its own turn on a worker, and one of
   the two runs still shows the publisher's pauses. Keyframe times stay within the spread
   between runs, and CPU per copy rises by about 8%.
-- **The comparisons at 1,600 need repeating** with the thread in both relays, and the
-  smaller sizes checking.
+- "With the receive thread" below repeats the comparison with the thread in both relays.
+
+**With the receive thread** (2026-12-23, artifacts
+`e2e-recv-2026-12-23-bf3-{w8,w12,fast8}-{flat,kf}-s*-{1,2,3}-notrace`, scripts in
+`e2e-recv-2026-12-23-setup`). Quinn `c055b0f7` drives every endpoint on a DPDK socket
+from a thread of its own, so both relays have it. The baseline now keeps up at every
+size with 8 workers; 12 make it faster at 1,600 and cost more CPU. Three interleaved
+rounds, 15 s warm-up, 20 s measured, receive ring 1,024. Every run delivered at least
+99.7% of the copies due, with no acknowledgement dropped at the relay. Medians,
+baseline / Stage 2, CPU without the poller:
+
+| Equal objects, 16 KiB | Baseline workers | CPU per copy, µs | p50, ms | p99, ms |
+| --: | --: | --: | --: | --: |
+| 100 | 8 | 114 / 84 | 1.31 / 1.02 | 1.9 / 1.5 |
+| 200 | 8 | 110 / 83 | 1.93 / 1.26 | 3.1 / 2.0 |
+| 400 | 8 | 110 / 84 | 3.21 / 1.70 | 5.7 / 3.3 |
+| 800 | 8 | 116 / 88 | 5.96 / 2.69 | 11.5 / 6.7 |
+| 1,600 | 8 | 120 / 87 | 12.1 / 5.1 | 23.3 / 16.4 |
+| 1,600 | 12 | 135 / 87 | 10.5 / 5.1 | 18.4 / 16.4 |
+
+| Large keyframes | Baseline workers | CPU per copy, µs | Keyframe p50, ms | Keyframe p99, ms | Other p50, ms | Other p99, ms |
+| --: | --: | --: | --: | --: | --: | --: |
+| 100 | 8 | 114 / 86 | 5.0 / 3.6 | 7.8 / 5.8 | 1.18 / 0.84 | 1.8 / 1.3 |
+| 400 | 8 | 112 / 88 | 17.0 / 8.4 | 27.3 / 14.4 | 2.95 / 1.29 | 5.1 / 2.6 |
+| 1,600 | 8 | 117 / 86 | 84.9 / 33.6 | 164 / 104 | 12.1 / 4.1 | 77.6 / 29.9 |
+| 1,600 | 12 | 134 / 86 | 68.2 / 33.6 | 96.5 / 104 | 10.2 / 4.1 | 40.4 / 29.9 |
+
+- **These replace the comparisons above.** Stage 2 uses 21–28% less CPU per copy than
+  the baseline at 8 workers, and 36% less than at 12.
+- **Its median lead grows with the subscribers**: 22% at 100 to 58% at 1,600 with equal
+  objects, and 27% to 60% for keyframes.
+- **Its tail lead does not.** Against 12 workers at 1,600, p99 is 11% lower with equal
+  objects, and for keyframes it is no better (96–109 ms against 95–98). Packets the
+  subscriber host drops may be part of that: a larger ring gave 71–73 ms before, without
+  the receive thread. They were not counted here.
+- **The thread helps the baseline and costs Stage 2 something.** At 400 the baseline's
+  keyframe p50 fell from 23.9 to 17.0 ms. Stage 2 with equal objects at 1,600 went from
+  76 to 87 µs per copy and from 11.7 to 16.4 ms at p99, on different days' runs. Why
+  was not measured; the thread is not pinned and may share a core with a pool thread.
+- **Stage 3 is still not worth building.** Grants would shorten each send call by about
+  a quarter, which more pool threads also do, and the tail they would have to improve
+  is not set by the send calls alone.
 
 ## Effort
 
