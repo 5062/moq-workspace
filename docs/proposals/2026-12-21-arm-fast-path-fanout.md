@@ -2,9 +2,10 @@
 
 Status: Stages 0–2 are built. Stage 2 passes its gate when timed on the wire
 without tracing, and failed it traced. Stage 3 is not started; Stage 4 has its
-scaling and keyframe runs ("With the receive thread"): at 8 workers each, 21–28%
-less relay CPU per copy than the improved baseline and a 23–43% lower p99 for equal
-objects. Effort figures are estimates in working days.
+scaling and keyframe runs ("The final comparison"): 27–34% less relay CPU per copy
+than the improved baseline with 8 workers, and from 200 subscribers up a 35–48% lower
+p99 for equal objects. At 1,600 its slowest keyframes are level with a 12-worker
+baseline's. Effort figures are estimates in working days.
 
 ## Objective
 
@@ -650,11 +651,11 @@ interleaved runs each at 400 subscribers, 16 KiB objects, no packet capture:
 ### 4. Evaluation — 5 days or more
 
 - [x] 100 to 1,600 subscribers, with the software plan's relay as the
-  baseline, not today's. "With the receive thread" below is the result; the rounds
+  baseline, not today's. "The final comparison" below is the result; the rounds
   before it had a slower subscriber or a starved receive task.
 - [ ] Loss at the subscribers, which moves copies back to the slow path. Set
   aside for now.
-- [x] A workload with periodic large keyframes. "With the receive thread" below.
+- [x] A workload with periodic large keyframes. "The final comparison" below.
 
 **1,600 subscribers** (2026-12-22, artifacts
 `e2e-scale-2026-12-22-bf3-s1600-{warm-fast8-1,warm-baseline-1,warm-baseline-2,warm-baseline-w15-1,warm-baseline-w15-2,g5-fast8-1}-notrace`,
@@ -1077,13 +1078,50 @@ CPU is equal objects / keyframes. The ordinary relay with 8 workers:
   Pinning only the receive thread was refused on the card, so that was not tested.
 - **It is not from waking often.** Gathering cut the thread's wakes to about a tenth;
   CPU barely moved and latency got worse. The cause is not known.
-- **500 µs turns suit Stage 2.** They recover most of the CPU and all of the p99, and
-  give its best keyframe tail, with nothing dropped in four runs.
+- **500 µs turns suit Stage 2.** They recover most of the CPU and all of the p99 for
+  equal objects. The better keyframe tail here did not repeat ("The final comparison").
 - **They do not suit the ordinary relay.** Its inbox overflows through the keyframe
   runs, and one run fell behind (97.7% delivered). 2,000 µs turns give it a better
   keyframe tail than the thread does, but it still drops packets. So the thread stays
   the default, and one turn length does not serve both relays.
-- Only 1,600 subscribers were tried, twice each.
+- Only 1,600 subscribers were tried here, twice each.
+
+**The final comparison** (2026-12-23, artifacts
+`e2e-turn-2026-12-23-bf3-{fast8,w12}-{flat,kf}-s*-{1,2,3}-notrace`, scripts in
+`e2e-turn-2026-12-23-setup`). Quinn `4cf3f68e` adds `QUINN_DPDK_RECEIVE_TURN_US`; Stage
+2's profile sets it to 500, and the baseline keeps the receive thread, so each relay
+receives the way that suits it. Three runs each of Stage 2 and of the baseline with 12
+workers; the 8-worker baseline is from "With the receive thread", since nothing it runs
+changed. The 12-worker baseline came out within 3% of its medians there. Medians,
+baseline / Stage 2:
+
+| Equal objects, 16 KiB | Baseline workers | CPU per copy, µs | p50, ms | p99, ms |
+| --: | --: | --: | --: | --: |
+| 100 | 8 | 114 / 83 | 1.31 / 1.00 | 1.9 / 1.7 |
+| 200 | 8 | 110 / 80 | 1.93 / 1.26 | 3.1 / 2.0 |
+| 400 | 8 | 110 / 80 | 3.21 / 1.70 | 5.7 / 3.2 |
+| 800 | 8 | 116 / 82 | 5.96 / 2.69 | 11.5 / 6.1 |
+| 1,600 | 8 | 120 / 79 | 12.1 / 4.7 | 23.3 / 12.1 |
+| 1,600 | 12 | 134 / 79 | 10.5 / 4.7 | 18.4 / 12.1 |
+
+| Large keyframes | Baseline workers | CPU per copy, µs | Keyframe p50, ms | Keyframe p99, ms | Other p50, ms | Other p99, ms |
+| --: | --: | --: | --: | --: | --: | --: |
+| 100 | 8 | 114 / 83 | 5.0 / 3.7 | 7.8 / 6.0 | 1.18 / 0.84 | 1.8 / 1.3 |
+| 400 | 8 | 112 / 82 | 17.0 / 8.7 | 27.3 / 14.7 | 2.95 / 1.31 | 5.1 / 2.5 |
+| 1,600 | 8 | 117 / 82 | 84.9 / 34.1 | 164 / 102 | 12.1 / 4.1 | 77.6 / 32.8 |
+| 1,600 | 12 | 133 / 82 | 68.2 / 34.1 | 94.4 / 102 | 10.2 / 4.1 | 39.8 / 32.8 |
+
+- **What the turns gained over the thread**: 1–9% less CPU per copy, most at 1,600, and
+  at 1,600 with equal objects a p99 of 12.1 ms instead of 16.4. Below that, latency is
+  the same.
+- **The keyframe tail at 1,600 did not improve.** The 73 ms measured while tuning was two
+  runs, 66 and 81 ms; these three gave 93, 102 and 102, the same as with the thread.
+  The baseline with 12 workers gave 93, 94 and 99. So Stage 2 has no lead there.
+- **Stage 2 drops packets while 1,600 subscribers join**: 0–540 with equal objects and
+  400–10,600 with keyframes, all within the first seconds and none in the measured
+  window. With the thread there were none.
+- One of its keyframe runs at 1,600 delivered 99.65% of the copies due, and another had
+  a p99.9 of 258 ms against 73 and 80 in the others. Neither was looked into.
 
 ## Effort
 
