@@ -2,6 +2,8 @@
 
 Status: research proposal. Nothing here changes the event contract or a relay
 profile yet.
+As of 2026-12-23, no measurement supports using the DPA for this relay; see
+[Merging acknowledgements](#merging-acknowledgements-2026-12-23).
 
 ## Objective
 
@@ -275,6 +277,59 @@ per-copy cost, and per-copy cost sets the tail latency. They are not shown to
 dominate real CPU, because about half of untraced per-copy CPU is unattributed.
 Before Phase 1, profile the untraced BF3 relay with sampling (`perf record` at
 400 subscribers) to attribute that CPU, and settle the gate on that profile.
+
+#### Merging acknowledgements (2026-12-23)
+
+The DPA is slower than the Arm cores at sending on this card
+([Arm fast-path plan](2026-12-21-arm-fast-path-fanout.md)), so its other
+candidate job was the receive side: merging subscribers' acknowledgements before
+they reach the relay. This test bounds what that could save, without DPA code. A
+throwaway Quinn patch asked subscribers, through QUIC's ACK_FREQUENCY extension,
+to acknowledge after about 1,000 packets or 25 ms instead of at their default.
+
+Both relays are the same binary on the BF3, untraced: the
+[fast path](../arm-fast-path-results.md) and the ordinary relay with 8 workers.
+Equal objects are 16 KiB at 30 fps. The keyframe load sends 12,603-byte objects
+with a 126,030-byte keyframe. Each cell gives two runs of 20 s. Packets are
+counted at the subscriber host's NIC and include everything subscribers send.
+CPU excludes the DPDK poller.
+
+| Relay, load, subscribers | Acknowledgements | Packets from subscribers per copy | CPU per copy | p50 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| Fast path, equal, 400 | default | 1.40, 1.40 | 79.9, 78.9 µs | 1.69, 1.72 ms | 3.1, 3.2 ms |
+| | fewest | 1.09, 1.08 | 79.1, 78.3 µs | 1.59, 1.62 ms | 3.4, 3.1 ms |
+| Fast path, equal, 1,600 | default | 1.34, 1.34 | 80.4, 79.0 µs | 4.72, 4.65 ms | 12.6, 12.2 ms |
+| | fewest | 1.06, 1.07 | 80.9, 81.0 µs | 4.59, 4.52 ms | 11.3, 11.4 ms |
+| Fast path, keyframes, 1,600 | default | 1.34, 1.30 | 81.8, 80.3 µs | 4.16, 4.10 ms | 50.9, 45.6 ms |
+| | fewest | 1.03, 1.04 | 81.7, 80.6 µs | 3.93, 3.83 ms | 65.0, 45.1 ms |
+| Ordinary, equal, 1,600 | default | 1.32, 1.32 | 118.8, 119.2 µs | 11.93, 11.93 ms | 23.1, 23.1 ms |
+| | fewest | 0.90, 0.91 | 119.8, 121.8 µs | 13.24, 13.24 ms | 26.2, 27.5 ms |
+
+- **There is little to merge.** Subscribers already send only about 1.3 packets
+  per copy of about 16 packets. An intermediate setting, one acknowledgement per
+  10 packets or so, did not lower that on the fast path.
+- **Fewer acknowledgements saved no measurable CPU.** The fast path received
+  about 20% fewer packets and the ordinary relay about 30% fewer. CPU per copy
+  moved by no more than about 2%, and not consistently down.
+- **The ordinary relay got worse.** Its p50 and p99 rose, and it delivered 99.6%
+  and 99.0% of copies instead of all of them.
+- **The fast path's tail may improve.** With equal objects at 1,600, p99 fell
+  about 8%. Keyframe objects' own p99 fell from 108 and 100 ms to 93 and 86 ms,
+  and the relay's receive queue dropped nothing, against about 10,000 packets
+  before. The keyframe load's p99 over all objects did not improve. Two runs each
+  make this a lead, not a result.
+
+This does not measure what acknowledgements cost in total. Phase 0's 18 µs per
+copy is traced elapsed time on an older relay, and the change here is too small
+to derive a cost per acknowledgement. Work that follows the number of packets
+acknowledged would also remain after merging.
+
+Verdict: **do not build acknowledgement merging**, on the DPA or on the polling
+core. With sending also slower there, no measurement so far supports using the
+DPA for this relay.
+
+Runs are under `artifacts/e2e-ack-2026-12-23-bf3-*`; the patch, scripts, and
+summary are in `artifacts/e2e-ack-2026-12-23-setup`.
 
 ### 1. Microbenchmarks on the card
 
