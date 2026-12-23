@@ -11,6 +11,8 @@
 
 - [Relay processing taxonomy](relay-processing-taxonomy.md) gives a shared
   vocabulary for comparing relay work, with examples from specific revisions.
+- [Sending relay copies from dedicated Arm cores](arm-fast-path-results.md) reports what
+  the BlueField-3 fast path saves in CPU and latency, and where it does not help.
 - [QUIC decoder evaluation](quic-decoder-replacement.md) records the October 2026
   experiments behind the decision to keep the workspace decoder.
 
@@ -23,7 +25,8 @@
 - [Cutting moq-dev relay CPU per copy in software](proposals/2026-12-10-moq-dev-relay-per-copy-cpu.md)
   proposes fixing the checksum, wakeup, and write overheads a BF3 profile found.
 - [A fast path for fan-out on the BlueField-3 Arm cores](proposals/2026-12-21-arm-fast-path-fanout.md)
-  proposes sending copies from dedicated Arm cores, then granting them ahead of the object.
+  is the full record behind those results. Its last stage, granting copies ahead of the
+  object, was not built.
 
 When a proposal ships, update the guide that describes the current behavior.
 Archive the proposal if it contains rationale or evidence worth keeping.

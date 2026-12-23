@@ -1,11 +1,10 @@
 # A fast path for fan-out on the BlueField-3 Arm cores
 
-Status: Stages 0–2 are built. Stage 2 passes its gate when timed on the wire
-without tracing, and failed it traced. Stage 3 is not started; Stage 4 has its
-scaling and keyframe runs ("The final comparison"): 27–34% less relay CPU per copy
-than the improved baseline with 8 workers, and from 200 subscribers up a 35–48% lower
-p99 for equal objects. At 1,600 its slowest keyframes are level with a 12-worker
-baseline's. Effort figures are estimates in working days.
+Status: finished at Stage 2 on 2026-12-23. The [results](../arm-fast-path-results.md)
+summarize it; this is the full record. Stages 0–2 are built. Stage 2 passes its gate
+when timed on the wire without tracing, and failed it traced. Stage 3 was measured
+first and not built. Stage 4 has its scaling and keyframe runs ("The final
+comparison"); packet loss was set aside. Effort figures are estimates in working days.
 
 ## Objective
 
@@ -545,7 +544,7 @@ Expected, from the profile and the notes above: 15–30 µs per copy on the fast
 cores, 40–50 µs of Arm CPU per copy in all, and p99 of 1.5–3 ms on four fast
 cores against the baseline's 9.95 ms.
 
-### 3. Grants — 5–10 days, only if Stage 2 passes
+### 3. Grants — not built
 
 Stage 2 still takes each connection's lock and reserves packets after the
 object arrives. Stage 3 removes both.
@@ -626,7 +625,7 @@ Means per call, or both runs where there are two:
 
 **Conclusion: do not build grants to remove the lock.** They would move a
 quarter of a copy's work off the critical path and leave CPU per copy about the
-same.
+same. Decided on 2026-12-23, with the final comparison in hand: stop at Stage 2.
 
 **Larger packets do not help much either** (2026-12-22, artifacts
 `e2e-mtu-2026-12-22-bf3-{baseline,baseline-mtu,fast8,fast8-mtu}-{1,2}-notrace`,
