@@ -1042,11 +1042,48 @@ baseline / Stage 2, CPU without the poller:
   the receive thread. They were not counted here.
 - **The thread helps the baseline and costs Stage 2 something.** At 400 the baseline's
   keyframe p50 fell from 23.9 to 17.0 ms. Stage 2 with equal objects at 1,600 went from
-  76 to 87 µs per copy and from 11.7 to 16.4 ms at p99, on different days' runs. Why
-  was not measured; the thread is not pinned and may share a core with a pool thread.
+  76 to 87 µs per copy and from 11.7 to 16.4 ms at p99, on different days' runs.
+  "Tuning the receive side" below confirms it side by side.
 - **Stage 3 is still not worth building.** Grants would shorten each send call by about
   a quarter, which more pool threads also do, and the tail they would have to improve
   is not set by the send calls alone.
+
+**Tuning the receive side** (2026-12-23, artifacts `e2e-tune-2026-12-23-bf3-*`, scripts
+and throwaway Quinn patches in `e2e-tune-2026-12-23-setup`). 1,600 subscribers, same
+settings as above. Averages of two runs unless noted; "turn" is how long Quinn's
+receive task may run before yielding, 50 µs by default (`RECV_TIME_BOUND`):
+
+| Stage 2 | CPU per copy, µs | p99, equal objects, ms | Keyframe p50, ms | Keyframe p99, ms |
+| --- | --: | --: | --: | --: |
+| Task on the runtime, 50 µs turns (before the thread) | 76 / 78 | 12.8 | 39 | 98 |
+| Receive thread | 85 / 87 | 16.5 | 37 | 93 |
+| Receive thread, gathering for 100 µs after a wake | 85 / 87 | 17.5 | 58 | 96 |
+| Receive thread, gathering for 1,000 µs | 83 / 86 | 18.9 | 70 | 118 |
+| Task on the runtime, 500 µs turns | 79 / 80 | 12.6 | 32 | 73 |
+| Task on the runtime, 2,000 µs turns | 83 / 86 | 13.9 | 34 | 101 |
+
+CPU is equal objects / keyframes. The ordinary relay with 8 workers:
+
+| Ordinary relay | CPU per copy, µs | p99, equal objects, ms | Keyframe p50, ms | Keyframe p99, ms | Packets dropped at its inbox, keyframes |
+| --- | --: | --: | --: | --: | --: |
+| Receive thread (three runs, above) | 120 / 117 | 23.3 | 85 | 164 | 0 |
+| 500 µs turns (each run) | 117 / 117, 131 | 20.4 | 71, 82 | 180, 478 | 128,000, 104,000 |
+| 2,000 µs turns (each run) | 116 / 118, 116 | 21.2 | 72, 71 | 90, 97 | 76,000, 77,000 |
+
+- **The thread's cost to Stage 2 is real**: about 11% more CPU per copy, and with equal
+  objects a p99 about 4 ms later.
+- **It is not from sharing a core.** The thread shared its core in 3 of 61 samples.
+  Keeping everything but the pool off the pool's cores left the CPU the same (one run).
+  Pinning only the receive thread was refused on the card, so that was not tested.
+- **It is not from waking often.** Gathering cut the thread's wakes to about a tenth;
+  CPU barely moved and latency got worse. The cause is not known.
+- **500 µs turns suit Stage 2.** They recover most of the CPU and all of the p99, and
+  give its best keyframe tail, with nothing dropped in four runs.
+- **They do not suit the ordinary relay.** Its inbox overflows through the keyframe
+  runs, and one run fell behind (97.7% delivered). 2,000 µs turns give it a better
+  keyframe tail than the thread does, but it still drops packets. So the thread stays
+  the default, and one turn length does not serve both relays.
+- Only 1,600 subscribers were tried, twice each.
 
 ## Effort
 
