@@ -171,6 +171,10 @@ with 16 KiB objects, untraced:
 
 - **CPU per copy falls 15%, all of it on the workers.** Latency does not improve; the
   median is 0.06 ms higher, and the runs were a day apart, so that may not be the fix.
+- **A second profile of the fixed relay puts the workers at 31 µs per copy**: 11.3 for
+  acknowledgements and receive, 10.4 for parking, waking and scheduling, 3.5 for the MoQ
+  layer, 3.1 for sending through `poll_transmit` (10.5 before), and 2.0 for timers and
+  congestion checks. The pool threads are unchanged at 36, of which 13.2 is sealing.
 - **The tables above predate the fix**, and the fixed relay was measured only at 400
   subscribers with equal objects. The ordinary relay does not use this path.
 - **Nothing left on the workers is work for the card.** What remains is releasing
@@ -178,6 +182,7 @@ with 16 KiB objects, untraced:
   per copy, and handling ACKs in batches off the connection tasks, were not tried.
 
 The runs are `artifacts/perf-2026-12-23-bf3-fast8-s400-notrace`,
+`artifacts/perf-2026-12-24-bf3-fast8-fix-s400-notrace`,
 `artifacts/trace-2026-12-24-bf3-fast8-s100`, and `artifacts/fix-2026-12-24-bf3-fast8-*`.
 
 ## Limits
