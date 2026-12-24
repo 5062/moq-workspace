@@ -17,17 +17,19 @@ RULES = [(c, b, re.compile(r)) for c, b, r in [
     ("hygiene", "instrumentation", r"quic_trace_|moq_trace|ObjectTrace|TransportCall|tracing_subscriber|tracing_core"),
     ("hygiene", "software checksum", r"checksum|cksum"),
     ("kept", "ACK and receive", r"handle_event|handle_decode|process_decrypted_packet|process_payload|on_ack_received"
-                                r"|on_packet_acked|received_ack_of|decrypt_packet|poll_recv|recvmmsg|4recv\b|EndpointDriver|poll_socket"),
+                                r"|on_packet_acked|received_ack_of|decrypt_packet|aes_gcm_dec_kernel|unprotect_header|SendBuffer3ack|PacketSpace4take|poll_recv|recvmmsg|4recv\b|EndpointDriver|poll_socket"),
     ("kept", "sent-packet tracking", r"PacketSpace4sent|PathData4sent|SentPacket|finish_and_track"),
+    ("kept", "timer re-arming", r"tokio4time|Sleep5reset|reregister"),
     ("kept", "congestion, pacing, loss timers", r"space_can_send|congestion|pacing|Pacer|detect_lost|loss_detection|on_loss|PacketSpace\w*can_send"),
-    ("removed", "seal and header protection", r"PacketBuilder6finish|encrypt_in_place"),
-    ("removed", "transmit", r"try_send|sendmsg|4send\b|dpdk|rte_|mlx5"),
-    ("removed", "packet building", r"write_stream_frames|PacketBuilder|populate_packet|poll_transmit"),
+    ("removed", "seal and header protection", r"PacketBuilder6finish|encrypt_in_place|aes_gcm_enc_kernel"),
+    ("removed", "transmit", r"try_send|sendmsg|4send\b|dpdk|rte_|rts_ring|mlx5|qd_tx_"),
+    ("removed", "packet building", r"write_stream_frames|PacketBuilder|populate_packet|poll_transmit|offload_build|write_offload_frame|write_chunks_now|send_now"),
     ("hygiene", "idle re-polls (and ingest)", r"accept_uni|accept_bi|SendBandwidth|AdapterRecv|RecvStream|recv_stream|has_more|decode_maybe"),
-    ("removed", "MoQ serve the copy", r"run_group|write_object_header|AdapterSend|SendStream|send_stream|poll_read_frames|GroupState|8consumer"),
+    ("removed", "MoQ serve the copy", r"run_group|write_object_header|AdapterSend|SendStream|send_stream|poll_read_frames|GroupState|8consumer|serve_parked|6fanout"),
     ("removed", "MoQ per-subscriber wakeups", r"kio6waiter|WaiterList|futures_unordered|FuturesUnordered"),
     ("hygiene", "idle re-polls (and ingest)", r"DriverState4poll|moq_net7session|moq_net4ietf"),
     ("ambiguous", "connection driver", r"ConnectionDriver"),
+    ("ambiguous", "thread park and wake", r"park|Condvar|parking_lot|epoll|notify|wake_by"),
     ("ambiguous", "tokio scheduling, parking, unplaced", r"tokio|parking_lot|park|epoll"),
 ]]
 
@@ -48,7 +50,7 @@ assert classify(["BTreeMap", "PacketSpace4sent", "finish_and_track", "poll_trans
 ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 ap.add_argument("--copies", type=float, required=True, help="copies delivered while perf recorded")
 ap.add_argument("--hz", type=float, default=999, help="perf sampling frequency")
-ap.add_argument("--workers", default="tokio-rt-worker", help="thread name of the relay's workers")
+ap.add_argument("--workers", default="tokio-rt-worker", help="thread name prefix to classify")
 args = ap.parse_args()
 
 counts, other_threads, total = collections.Counter(), collections.Counter(), 0
@@ -57,7 +59,7 @@ for block in sys.stdin.read().split("\n\n"):
     if len(lines) < 2:
         continue
     comm = lines[0].rsplit(None, 1)[0].strip()
-    if comm != args.workers:
+    if not comm.startswith(args.workers):
         other_threads[comm] += 1
         continue
     frames = [f.split(None, 1)[1] for f in lines[1:] if len(f.split(None, 1)) > 1 and "[unknown]" not in f]
