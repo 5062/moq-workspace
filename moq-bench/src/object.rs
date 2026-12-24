@@ -89,6 +89,7 @@ pub fn decode(payload: &[u8]) -> Option<Shape> {
         keyframe_size: Some(field(1)),
         group_size: field(2),
         fps: field(3),
+        uplink_mbps: None,
     })
 }
 
@@ -102,6 +103,7 @@ mod tests {
             frame_size: 512,
             keyframe_size: None,
             group_size: 4,
+            uplink_mbps: None,
         }
     }
 

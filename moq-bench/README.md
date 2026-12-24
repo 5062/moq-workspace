@@ -32,7 +32,8 @@ The peers are a fixture and a baseline, never a comparison row.
   --subscribe 1` opens `N` sessions that each subscribe once, so a relay emits `N`
   copies of every group without the runner needing `N` hosts. Each session binds its
   own QUIC endpoint and UDP port, so the relay sees `N` distinct peers rather than one
-  socket, and `--client-bind` must leave the port at 0 when `N` is above 1.
+  socket. The ports are any free ones, or, if `--client-bind` names a port, that one
+  and those after it.
   The sessions are dealt out to as many tokio runtimes as the host has CPUs, so
   that they do not wait for one shared I/O poller when every copy lands at once.
 
@@ -71,8 +72,9 @@ moq-bench/target/release/moq-bench \
 
 The server accepts every flag `moq-native` defines for its server and the client
 accepts every client flag, because both flatten those configs. `--duration`,
-`--report`, `--fps`, `--frame-size`, `--keyframe-size`, and `--group-size` are the peers' own, and the
-server logs `listening` once its listener is bound so a runner can wait for it.
+`--report`, `--fps`, `--frame-size`, `--keyframe-size`, `--group-size`, and
+`--uplink-mbps` are the peers' own, and the server logs `listening` once its listener
+is bound so a runner can wait for it.
 
 With `MOQ_BENCH_DELIVERY=1`, the client additionally writes version-1
 `MOQ_BENCH_DELIVERY {JSON}` records to stderr, beside its logs and in one write
@@ -107,12 +109,18 @@ header of the magic `moqbench` followed by `frame_size`, `keyframe_size`,
 `group_size`, and `fps` as little-endian `u64`s, zero-padded to the keyframe's
 size. Group sequence and path are already on the wire.
 
+`--uplink-mbps` sends the payload in 1,200-byte parts at that rate, one frame after
+another, instead of each frame at once. A frame's send time is then when it was due, so
+its latency includes its time on the uplink. The rate must exceed what the frames take,
+or they fall further behind all run.
+
 Every frame ends with its send time, the publisher's `CLOCK_MONOTONIC` in
 nanoseconds as a little-endian `u64`. A subscriber subtracts it from its own clock
 on arrival and keeps a cumulative histogram with buckets at most 1.6% wide. With
 `MOQ_BENCH_DELIVERY` set it prints the histogram's non-empty buckets each second as
-`MOQ_BENCH_LATENCY {"schema_version":2,"monotonic_ns":…,"pid":…,"buckets":[[lower_ns,frames,keyframes],…]}`,
-where `frames` includes the keyframes.
+`MOQ_BENCH_LATENCY {"schema_version":3,"monotonic_ns":…,"pid":…,"connections":"even"|"odd","buckets":[[lower_ns,frames,keyframes],…]}`,
+where `frames` includes the keyframes. The even and the odd connections have a line
+each.
 The two clocks agree only on one host, so the analysis keeps these figures only when
 the publisher and subscriber share one.
 

@@ -184,6 +184,16 @@ class ConfigurationTests(unittest.TestCase):
         command = commands(config, placement_for(config)).publisher
         self.assertEqual(command[command.index("--keyframe-size") + 1], "4096")
 
+    def test_an_uplink_and_subscriber_ports_reach_their_peers(self) -> None:
+        settings = dict(protocol=PROTOCOL, output=pathlib.Path("run"), relay_args=())
+        with self.assertRaisesRegex(ValidationError, "must exceed the 3.9 Mbit/s"):
+            ExperimentConfig(**settings, uplink_mbps=3)
+        config = ExperimentConfig(**settings, uplink_mbps=25, subscriber_port=20480)
+        command = commands(config, placement_for(config))
+        self.assertEqual(command.publisher[command.publisher.index("--uplink-mbps") + 1], "25")
+        self.assertNotIn("--client-bind", command.publisher)
+        self.assertEqual(command.subscriber[command.subscriber.index("--client-bind") + 1], "[::]:20480")
+
     def test_only_peers_on_the_relay_host_are_pinned_off_its_cpu(self) -> None:
         relay = HostConfig(ssh="me@relay.example", workdir="/tmp/runs")
         peer = HostConfig(ssh="me@peer.example", binary="/usr/bin/moq-bench", workdir="/tmp/runs")

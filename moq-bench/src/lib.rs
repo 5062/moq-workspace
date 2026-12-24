@@ -112,6 +112,14 @@ pub struct Shape {
     /// Zeroed frames per group following the keyframe. May be zero.
     #[arg(long, env = "MOQ_BENCH_GROUP_SIZE", default_value_t = Shape::default().group_size)]
     pub group_size: u64,
+    /// Megabits per second of payload a publisher sends at, as over an uplink that slow.
+    /// Writes each frame whole if unset.
+    #[arg(
+        long,
+        env = "MOQ_BENCH_UPLINK_MBPS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub uplink_mbps: Option<u64>,
 }
 
 impl Default for Shape {
@@ -121,6 +129,7 @@ impl Default for Shape {
             frame_size: 16_384,
             keyframe_size: None,
             group_size: 0,
+            uplink_mbps: None,
         }
     }
 }

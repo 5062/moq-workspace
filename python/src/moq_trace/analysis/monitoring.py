@@ -58,6 +58,7 @@ _LATENCY_COLUMNS = pa.schema(
         ("pid", pa.int32()),
         ("monotonic_ns", pa.int64()),
         ("elapsed_ns", pa.int64()),
+        ("connections", pa.string()),
         ("lower_ns", pa.uint64()),
         ("frames", pa.uint64()),
         ("keyframes", pa.uint64()),
@@ -147,13 +148,13 @@ def _read_deliveries(
     """
 
     previous = {}
-    latency = None
+    latency = {}
     with path.open() as stream:
         for line in stream:
             if line.startswith("MOQ_BENCH_LATENCY "):
                 if latencies is not None:
                     sample = line.removeprefix("MOQ_BENCH_LATENCY ")
-                    latency = _read_latency(sample, host, origin_ns, latency, latencies)
+                    _read_latency(sample, host, origin_ns, latency, latencies)
                 continue
             if not line.startswith("MOQ_BENCH_DELIVERY "):
                 continue
@@ -179,14 +180,14 @@ def _read_deliveries(
             )
     if set(previous) != set(range(subscribers)):
         raise ValueError("missing delivered payload counters; rebuild reference peers or disable monitor_goodput")
-    if latencies is not None and latency is None:
+    if latencies is not None and set(latency) != {"even", "odd"}:
         raise ValueError("missing latency histograms; rebuild reference peers")
 
 
 def _read_latency(
-    line: str, host: MonitoringHost, origin_ns: int, before: LatencySample | None, latencies: sql.Rows
-) -> LatencySample:
-    """Check one cumulative histogram against the previous one and queue its buckets."""
+    line: str, host: MonitoringHost, origin_ns: int, previous: dict[str, LatencySample], latencies: sql.Rows
+) -> None:
+    """Check one cumulative histogram against the same connections' previous one and queue its buckets."""
 
     row = LatencySample.model_validate_json(line)
     if row.pid != host.roles["subscriber"]:
@@ -196,6 +197,7 @@ def _read_latency(
     counts = {lower: (frames, keyframes) for lower, frames, keyframes in row.buckets}
     if len(counts) != len(row.buckets):
         raise ValueError("latency sample repeats a bucket")
+    before = previous.get(row.connections)
     if before is not None and (
         row.monotonic_ns <= before.monotonic_ns
         or any(
@@ -207,8 +209,8 @@ def _read_latency(
         raise ValueError("latency time/counters are not monotonic")
     elapsed_ns = row.monotonic_ns - host.offset_ns - origin_ns
     for lower, frames, keyframes in row.buckets:
-        latencies.append((host.host, row.pid, row.monotonic_ns, elapsed_ns, lower, frames, keyframes))
-    return row
+        latencies.append((host.host, row.pid, row.monotonic_ns, elapsed_ns, row.connections, lower, frames, keyframes))
+    previous[row.connections] = row
 
 
 def read_manifest(path: pathlib.Path) -> MonitoringManifest:
@@ -325,7 +327,7 @@ def _write_summary(connection: duckdb.DuckDBPyConnection, path: pathlib.Path, ma
     deliveries = _records(connection, "monitoring.delivery_summary")
     start_ns, end_ns = connection.execute("SELECT start_ns, end_ns FROM monitoring.window").fetchone()
     summary = {
-        "schema_version": 3,
+        "schema_version": 4,
         "window_seconds": (end_ns - start_ns) / 1e9,
         "hosts": [host.model_dump() for host in manifest.hosts],
         "resources": _records(connection, "monitoring.resource_summary"),

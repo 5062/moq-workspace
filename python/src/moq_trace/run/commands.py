@@ -82,7 +82,11 @@ def commands(config: ExperimentConfig, placement: Placement, peer_cpus: Sequence
 
     publisher = _peer(config, placement, "publisher", peer_cpus)
     publisher.extend(["--name", "relay-latency", "--connections", "1", "--broadcasts", "1", "--subscribe", "0"])
+    if config.uplink_mbps is not None:
+        publisher.extend(["--uplink-mbps", str(config.uplink_mbps)])
     subscriber = _peer(config, placement, "subscriber", peer_cpus)
+    if config.subscriber_port is not None:
+        subscriber.extend(["--client-bind", f"[::]:{config.subscriber_port}"])
     # One session per subscriber, each taking a single subscription, so the relay
     # emits `subscribers` copies of every group for the analysis to compare against.
     subscriber.extend(

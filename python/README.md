@@ -94,7 +94,11 @@ object of each group and for the rest, so the setup cost stays visible.
 `--keyframe-size` makes the first object of each group a different size, as in
 encoded video. It needs `--no-trace`, because the trace analysis expects one object
 size. `monitoring-summary.json` gives the subscriber's latency for all objects, the
-keyframes, and the others.
+keyframes, and the others, over all subscribers and over the even and odd ones apart.
+`--uplink-mbps` paces the publisher's payload to that rate, and its objects' latency
+then counts from when each was due. `--subscriber-port` gives the subscribers consecutive
+ports from that one, so a shaper on their host can give each its own link:
+[`experiments/shape-links.sh`](../experiments/shape-links.sh).
 
 Each relay gets its own subdirectory under `--output`. By default, the directory
 under `artifacts/` starts with a UTC timestamp and the relay names, followed by

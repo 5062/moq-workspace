@@ -57,6 +57,8 @@ _BENCH_SETTINGS = (
     "subscribers",
     "object_size",
     "keyframe_size",
+    "uplink_mbps",
+    "subscriber_port",
     "fps",
     "objects_per_group",
     "warmup_seconds",

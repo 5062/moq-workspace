@@ -83,13 +83,17 @@ class MonitoringTests(unittest.TestCase):
         # Cumulative histograms; the 3 ms bucket first appears inside the window.
         self.latencies = [
             dict(
-                schema_version=2,
+                schema_version=3,
                 monotonic_ns=(100 + second) * 1_000_000_000,
                 pid=10,
-                buckets=[[1_000_000, 10 * second, 0], [2_000_000, second, second]]
-                + ([[3_000_000, 1, 1]] if second >= 5 else []),
+                connections=connections,
+                buckets=buckets,
             )
             for second in (1, 3, 5, 6)
+            for connections, buckets in (
+                ("even", [[1_000_000, 10 * second, 0]]),
+                ("odd", [[2_000_000, second, second]] + ([[3_000_000, 1, 1]] if second >= 5 else [])),
+            )
         ]
 
     def _ingest(self):
@@ -154,15 +158,19 @@ class MonitoringTests(unittest.TestCase):
         self._share_publisher_host()
         self._ingest()
         rows = self.db.execute(
-            "SELECT objects, covered_seconds, frames, p50_ns, p90_ns, p99_ns, p999_ns, max_ns "
-            "FROM monitoring.latency_summary ORDER BY objects"
+            "SELECT connections, objects, covered_seconds, frames, p50_ns, p90_ns, p99_ns, p999_ns, max_ns "
+            "FROM monitoring.latency_summary ORDER BY connections, objects"
         ).fetchall()
         self.assertEqual(
             rows,
             [
-                ("all", 4.0, 45, 1_000_000, 2_000_000, 3_000_000, 3_000_000, 3_000_000),
-                ("keyframe", 4.0, 5, 2_000_000, 3_000_000, 3_000_000, 3_000_000, 3_000_000),
-                ("other", 4.0, 40, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000),
+                ("all", "all", 4.0, 45, 1_000_000, 2_000_000, 3_000_000, 3_000_000, 3_000_000),
+                ("all", "keyframe", 4.0, 5, 2_000_000, 3_000_000, 3_000_000, 3_000_000, 3_000_000),
+                ("all", "other", 4.0, 40, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000),
+                ("even", "all", 4.0, 40, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000),
+                ("even", "other", 4.0, 40, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000),
+                ("odd", "all", 4.0, 5, 2_000_000, 3_000_000, 3_000_000, 3_000_000, 3_000_000),
+                ("odd", "keyframe", 4.0, 5, 2_000_000, 3_000_000, 3_000_000, 3_000_000, 3_000_000),
             ],
         )
 
@@ -177,7 +185,7 @@ class MonitoringTests(unittest.TestCase):
 
     def test_latency_reset_and_missing_histograms_are_rejected(self):
         self._share_publisher_host()
-        self.latencies[2]["buckets"] = [[1_000_000, 1, 0]]
+        self.latencies[4]["buckets"] = [[1_000_000, 1, 0]]
         with self.assertRaisesRegex(TraceError, "latency time/counters"):
             self._ingest()
         self._clear()

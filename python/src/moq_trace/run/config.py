@@ -134,6 +134,13 @@ class ExperimentConfig(StrictModel):
     keyframe_size: int | None = Field(
         default=None, gt=0, description="Bytes of each group's first object, if different. Needs --no-trace."
     )
+    uplink_mbps: int | None = Field(
+        default=None, gt=0, description="Pace the publisher's payload to this rate instead of writing objects whole."
+    )
+    # Lets a link shaper on the subscriber's host tell the sessions apart by port.
+    subscriber_port: int | None = Field(
+        default=None, gt=0, le=65_535, description="First of the subscribers' consecutive UDP ports (default: any)."
+    )
     fps: int = Field(default=30, gt=0, description="Objects published per second.")
     # One second of 30 fps video per group. Every group opens a new stream, so one
     # object per group charges stream setup to every object instead of to one per
@@ -203,6 +210,16 @@ class ExperimentConfig(StrictModel):
 
         if self.keyframe_size is not None and self.trace:
             raise ValueError("keyframe_size needs trace off, because the trace analysis expects one object size")
+        return self
+
+    @model_validator(mode="after")
+    def uplink_carries_the_objects(self) -> "ExperimentConfig":
+        """Refuse an uplink slower than the objects, which would fall further behind all run."""
+
+        group = (self.keyframe_size or self.object_size) + (self.objects_per_group - 1) * self.object_size
+        mbps = group * 8 * self.fps / self.objects_per_group / 1e6
+        if self.uplink_mbps is not None and mbps >= self.uplink_mbps:
+            raise ValueError(f"uplink_mbps must exceed the {mbps:.1f} Mbit/s the objects take")
         return self
 
     @model_validator(mode="after")

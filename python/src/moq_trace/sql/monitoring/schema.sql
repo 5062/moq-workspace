@@ -23,7 +23,7 @@ CREATE TABLE monitoring.deliveries (
 -- bucket per sample. Only kept when the publisher shares the subscriber's clock.
 CREATE TABLE monitoring.latencies (
     host VARCHAR, pid INTEGER, monotonic_ns BIGINT, elapsed_ns BIGINT,
-    lower_ns UBIGINT, frames UBIGINT, keyframes UBIGINT
+    connections VARCHAR, lower_ns UBIGINT, frames UBIGINT, keyframes UBIGINT
 );
 
 CREATE VIEW monitoring.resource_intervals AS
@@ -114,34 +114,40 @@ FROM monitoring.delivery_intervals AS d, monitoring.window AS w
 WHERE d.start_ns >= w.start_ns AND d.end_ns <= w.end_ns GROUP BY host, pid, connection;
 
 -- The frames received between the first and last histogram samples inside the
--- window: all of them, each group's keyframe, and the others. Percentiles are
--- bucket lower bounds, at most 1.6% under the true value.
+-- window: all of them, each group's keyframe, and the others, over all connections
+-- and over the even and odd ones. Percentiles are bucket lower bounds, at most 1.6%
+-- under the true value.
 CREATE VIEW monitoring.latency_summary AS
 WITH bounds AS (
     SELECT host, pid, min(elapsed_ns) AS first_ns, max(elapsed_ns) AS last_ns
     FROM monitoring.latencies, monitoring.window
     WHERE elapsed_ns BETWEEN start_ns AND end_ns GROUP BY host, pid
+), links AS (
+    SELECT host, pid, elapsed_ns, lower_ns, frames, keyframes,
+           unnest(['all', connections]) AS connections
+    FROM monitoring.latencies
 ), kinds AS (
-    SELECT host, pid, elapsed_ns, lower_ns,
+    SELECT host, pid, elapsed_ns, lower_ns, connections,
            unnest(['all', 'keyframe', 'other']) AS objects,
            unnest([frames, keyframes, frames - keyframes]) AS count
-    FROM monitoring.latencies
+    FROM links
 ), counts AS (
-    SELECT host, pid, objects, lower_ns, first_ns, last_ns,
+    SELECT host, pid, connections, objects, lower_ns, first_ns, last_ns,
            sum(count) FILTER (WHERE elapsed_ns = last_ns)
            - coalesce(sum(count) FILTER (WHERE elapsed_ns = first_ns), 0) AS frames
     FROM kinds JOIN bounds USING (host, pid)
-    WHERE elapsed_ns IN (first_ns, last_ns) GROUP BY host, pid, objects, lower_ns, first_ns, last_ns
+    WHERE elapsed_ns IN (first_ns, last_ns)
+    GROUP BY host, pid, connections, objects, lower_ns, first_ns, last_ns
 ), cumulative AS (
-    SELECT *, sum(frames) OVER (PARTITION BY host, pid, objects ORDER BY lower_ns) AS below,
-           sum(frames) OVER (PARTITION BY host, pid, objects) AS total
+    SELECT *, sum(frames) OVER (PARTITION BY host, pid, connections, objects ORDER BY lower_ns) AS below,
+           sum(frames) OVER (PARTITION BY host, pid, connections, objects) AS total
     FROM counts WHERE frames > 0
 )
-SELECT host, pid, objects, (any_value(last_ns) - any_value(first_ns)) / 1e9 AS covered_seconds,
+SELECT host, pid, connections, objects, (any_value(last_ns) - any_value(first_ns)) / 1e9 AS covered_seconds,
        any_value(total)::UBIGINT AS frames,
        min(lower_ns) FILTER (WHERE below >= 0.5 * total) AS p50_ns,
        min(lower_ns) FILTER (WHERE below >= 0.9 * total) AS p90_ns,
        min(lower_ns) FILTER (WHERE below >= 0.99 * total) AS p99_ns,
        min(lower_ns) FILTER (WHERE below >= 0.999 * total) AS p999_ns,
        max(lower_ns) AS max_ns
-FROM cumulative GROUP BY host, pid, objects;
+FROM cumulative GROUP BY host, pid, connections, objects;

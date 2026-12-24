@@ -114,11 +114,11 @@ async fn main() -> anyhow::Result<()> {
 
     // A shared endpoint would funnel every session through one socket and one driver
     // task, which a relay sees as a single 4-tuple and which caps fan-out on the
-    // client side. Every session therefore binds its own, and a fixed port could only
-    // be bound once.
+    // client side. Every session therefore binds its own: any free port, or from a
+    // fixed port upward, one each.
     anyhow::ensure!(
-        args.connections == 1 || args.client.bind.port() == 0,
-        "--client-bind needs port 0 when --connections is above 1"
+        u64::from(args.client.bind.port()) + args.connections <= 65_536,
+        "--client-bind leaves too few ports above it for --connections"
     );
     raise_open_file_limit(args.connections)?;
     let mut config = args.client.clone();
@@ -138,6 +138,10 @@ async fn main() -> anyhow::Result<()> {
     )?;
     let mut sessions = JoinSet::new();
     for index in 0..args.connections {
+        let mut config = config.clone();
+        if config.bind.port() != 0 {
+            config.bind.set_port(config.bind.port() + index as u16);
+        }
         let session = Session {
             index,
             name: args.name.clone(),
@@ -145,7 +149,7 @@ async fn main() -> anyhow::Result<()> {
             broadcasts: args.broadcasts,
             subscribe: args.subscribe,
             shape: args.shape,
-            config: config.clone(),
+            config,
             url: url.clone(),
             stats: stats.clone(),
         };

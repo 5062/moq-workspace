@@ -16,7 +16,9 @@ pub struct Stats {
     subscriptions: AtomicU64,
     mismatches: AtomicU64,
     received: Vec<Received>,
-    latency: Vec<Latency>,
+    /// One histogram of the even connections' frames and one of the odd ones', which a
+    /// run can put on links of different speeds.
+    latency: [Vec<Latency>; 2],
 }
 
 /// One bucket of the latency histogram.
@@ -103,7 +105,7 @@ impl Stats {
             subscriptions: AtomicU64::default(),
             mismatches: AtomicU64::default(),
             received: (0..connections).map(|_| Received::default()).collect(),
-            latency: (0..BUCKETS).map(|_| Latency::default()).collect(),
+            latency: [(); 2].map(|()| (0..BUCKETS).map(|_| Latency::default()).collect()),
         }
     }
     /// Count a session as live until the returned guard drops.
@@ -134,8 +136,8 @@ impl Stats {
 
     /// Record one frame's publish-to-receive time. It is meaningful only when the
     /// publisher stamped it on this host's clock.
-    pub fn latency(&self, ns: u64, keyframe: bool) {
-        let bucket = &self.latency[bucket(ns)];
+    pub fn latency(&self, connection: usize, ns: u64, keyframe: bool) {
+        let bucket = &self.latency[connection % 2][bucket(ns)];
         bucket.frames.fetch_add(1, Ordering::Relaxed);
         if keyframe {
             bucket.keyframes.fetch_add(1, Ordering::Release);
@@ -221,8 +223,9 @@ impl Stats {
     }
 
     /// Write cumulative received payload counters and the cumulative latency
-    /// histogram, as `[lower_ns, frames, keyframes]` of its non-empty buckets, on
-    /// the Linux host clock. `frames` includes the keyframes.
+    /// histograms of the even and the odd connections, as `[lower_ns, frames,
+    /// keyframes]` of their non-empty buckets, on the Linux host clock. `frames`
+    /// includes the keyframes.
     ///
     /// The records go to stderr in one write under its lock, beside the logs.
     /// Over ssh, stdout and stderr travel as separate streams that a runner
@@ -244,23 +247,24 @@ impl Stats {
             )
             .expect("writing to a String cannot fail");
         }
-        let buckets: Vec<String> = self
-            .latency
-            .iter()
-            .enumerate()
-            .filter_map(|(index, bucket)| {
-                // Keyframes first: they are counted last, so they never exceed the frames.
-                let keyframes = bucket.keyframes.load(Ordering::Acquire);
-                let frames = bucket.frames.load(Ordering::Relaxed);
-                (frames > 0).then(|| format!("[{},{frames},{keyframes}]", lower_ns(index)))
-            })
-            .collect();
-        writeln!(
-            report,
-            "MOQ_BENCH_LATENCY {{\"schema_version\":2,\"monotonic_ns\":{ns},\"pid\":{pid},\"buckets\":[{}]}}",
-            buckets.join(",")
-        )
-        .expect("writing to a String cannot fail");
+        for (connections, latency) in ["even", "odd"].into_iter().zip(&self.latency) {
+            let buckets: Vec<String> = latency
+                .iter()
+                .enumerate()
+                .filter_map(|(index, bucket)| {
+                    // Keyframes first: they are counted last, so they never exceed the frames.
+                    let keyframes = bucket.keyframes.load(Ordering::Acquire);
+                    let frames = bucket.frames.load(Ordering::Relaxed);
+                    (frames > 0).then(|| format!("[{},{frames},{keyframes}]", lower_ns(index)))
+                })
+                .collect();
+            writeln!(
+                report,
+                "MOQ_BENCH_LATENCY {{\"schema_version\":3,\"monotonic_ns\":{ns},\"pid\":{pid},\"connections\":\"{connections}\",\"buckets\":[{}]}}",
+                buckets.join(",")
+            )
+            .expect("writing to a String cannot fail");
+        }
         // The logger writes each event to stderr under the same lock.
         std::io::stderr()
             .lock()

@@ -52,7 +52,8 @@ pub async fn drain(
             frames += 1;
             stats.frame_recv(connection, frame.payload.len());
             if let Some(sent) = object::sent_ns(&frame.payload) {
-                stats.latency(monotonic_ns().saturating_sub(sent), keyframe);
+                let ns = monotonic_ns().saturating_sub(sent);
+                stats.latency(connection, ns, keyframe);
             }
         }
 
