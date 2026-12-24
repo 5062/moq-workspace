@@ -27,6 +27,8 @@
 - [A fast path for fan-out on the BlueField-3 Arm cores](proposals/2026-12-21-arm-fast-path-fanout.md)
   is the full record behind those results. Its last stage, granting copies ahead of the
   object, was not built.
+- [Scheduling fan-out by each subscriber's link](proposals/2026-12-24-fanout-scheduling.md)
+  proposes choosing whose packets a relay sends next, tested on slow subscriber links.
 
 When a proposal ships, update the guide that describes the current behavior.
 Archive the proposal if it contains rationale or evidence worth keeping.
