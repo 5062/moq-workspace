@@ -175,6 +175,11 @@ with 16 KiB objects, untraced:
   acknowledgements and receive, 10.4 for parking, waking and scheduling, 3.5 for the MoQ
   layer, 3.1 for sending through `poll_transmit` (10.5 before), and 2.0 for timers and
   congestion checks. The pool threads are unchanged at 36, of which 13.2 is sealing.
+- **Releasing a write's acknowledged stream data in one step saves 2 µs more.** Inside
+  ACK processing, 4.0 µs per copy released the stream's bytes packet by packet and 2.4
+  removed sent-packet records. quinn now merges frames that continue one another before
+  releasing them: 65.4, 65.6, 65.7 µs per copy in three runs, against 67.7 and 67.8, with
+  latency unchanged. A single record for an object's packets was not built.
 - **The tables above predate the fix**, and the fixed relay was measured only at 400
   subscribers with equal objects. The ordinary relay does not use this path.
 - **Nothing left on the workers is work for the card.** What remains is releasing
@@ -183,7 +188,7 @@ with 16 KiB objects, untraced:
 
 The runs are `artifacts/perf-2026-12-23-bf3-fast8-s400-notrace`,
 `artifacts/perf-2026-12-24-bf3-fast8-fix-s400-notrace`,
-`artifacts/trace-2026-12-24-bf3-fast8-s100`, and `artifacts/fix-2026-12-24-bf3-fast8-*`.
+`artifacts/trace-2026-12-24-bf3-fast8-s100`, `artifacts/fix-2026-12-24-bf3-fast8-*`, and `artifacts/ackrun-2026-12-24-bf3-fast8-*`.
 
 ## Limits
 
