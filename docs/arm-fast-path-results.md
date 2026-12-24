@@ -133,6 +133,53 @@ Earlier figures in the plan predate some of these fixes and should not be quoted
 them are an ordinary relay that cannot serve 1,600 subscribers and a 73 ms keyframe p99
 from two tuning runs, which three more did not repeat.
 
+## After the comparison: an empty packet per copy
+
+2026-12-24. A profile of the fast path's relay at 400 subscribers (`perf`, 15 s inside the
+measured window, classified with `experiments/perf-classify.py`) split its 80 µs per copy
+into 37 on the pool threads and 44 on the Tokio workers:
+
+| Tokio workers' work | µs per copy |
+| --- | --: |
+| Acknowledgements and receive | 12.5 |
+| Parking and waking workers, Tokio's scheduler, connection driver | 12.6 |
+| Sending packets through `poll_transmit` | 10.5 |
+| MoQ layer: per-subscriber wakeups, serving, re-polls | 4.6 |
+| Timers, congestion and pacing checks | 3.1 |
+
+- **Acknowledgement cost follows the packets acknowledged**, about 0.6 µs each: 9.3 of the
+  12.5 µs release sent-packet records and stream ranges one packet at a time. Decrypting
+  the ACK packets is about 2 µs.
+- **The workers were sending an empty packet after every object.** A traced run at 100
+  subscribers showed 1.22 packets of 30 bytes per copy from the workers, each 30–50 µs
+  after the pool's burst. `write_offload_frame` took a stream's data and left the stream
+  queued for `poll_transmit`, which started a packet, found nothing to write, and sent
+  the header, padding, and tag.
+
+quinn now takes the stream off the queue with the last of its data. At 400 subscribers
+with 16 KiB objects, untraced:
+
+| | Before, 3 runs on 23 Dec | Fixed, 2 runs on 24 Dec |
+| --- | --- | --- |
+| CPU per copy, µs | 79.0, 79.6, 80.4 | 67.7, 67.8 |
+| Tokio workers | 43.1–44.1 | 31.7, 31.9 |
+| Pool threads | 36.1–36.4 | 35.7, 36.0 |
+| p50, ms | 1.69–1.70 | 1.75, 1.77 |
+| p99, ms | 3.11–3.24 | 3.15, 3.28 |
+| 30-byte packets from the workers, per copy, at 100 subscribers | 1.22 | 0.00 |
+| Small packets received, per copy, at 100 subscribers | 1.43 | 1.12 |
+
+- **CPU per copy falls 15%, all of it on the workers.** Latency does not improve; the
+  median is 0.06 ms higher, and the runs were a day apart, so that may not be the fix.
+- **The tables above predate the fix**, and the fixed relay was measured only at 400
+  subscribers with equal objects. The ordinary relay does not use this path.
+- **Nothing left on the workers is work for the card.** What remains is releasing
+  acknowledged packets and waking a task for each inbound packet. One sent-packet record
+  per copy, and handling ACKs in batches off the connection tasks, were not tried.
+
+The runs are `artifacts/perf-2026-12-23-bf3-fast8-s400-notrace`,
+`artifacts/trace-2026-12-24-bf3-fast8-s100`, and `artifacts/fix-2026-12-24-bf3-fast8-*`.
+
 ## Limits
 
 - **Packet loss was not evaluated.** Loss moves copies back to the ordinary path, so the
