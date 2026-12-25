@@ -148,7 +148,7 @@ needs links that drop, and the ordinary relay never calls `offload_build`.
   flooded, and the relay's card sent at most 207,000 packets in 65 ms, full-sized ones.
 - **It is not the relay's lost acknowledgements.** The relay drops packets at its inbox in
   these runs, but with a receive thread of its own it dropped none there and the card still
-  lost 517,434. Nor is it the links' queue length: 2,000 packets instead of 100 changed nothing.
+  lost 517,434.
 
 Results of the pool on links that drop, before the fix, include this bug. With the
 fix, the halves of 10 and 100 Mbps give the following. The ordinary relay's two runs were
@@ -160,9 +160,41 @@ fix, the halves of 10 and 100 Mbps give the following. The ordinary relay's two 
 | Ordinary, first | 1 | 157 / 298 | 129 / 241 | not recorded |
 | Ordinary, second | 1 | 195 / 344 | 176 / 323 | 0.13% / 0.03% |
 
-The pool does not pace, and a keyframe is more packets than a link queues, which may be why
-its links drop more. The relay also still drops 330,000 to 1.1 million received packets a run
-at its inbox, which the ordinary relay hardly does.
+**Where the pool's delay on these links comes from.** Eighteen more runs on 2026-12-25, of 60
+seconds, each changed one thing. A keyframe is about 100 packets, the pool sends it at once,
+and a link queues 100. At 1,600 subscribers on halves of 10 and 100 Mbps unless a row says
+otherwise, keyframe p50 / p99 in ms:
+
+| Change | Runs | Slow half | Fast half | Dropped at slow / fast links |
+| --- | --: | --: | --: | --: |
+| None | 3 | 233-243 / 340-424 | 126-138 / 250-306 | 1.8-2.1% / 1.1-1.2% |
+| Links queue 2,000 packets | 2 | 187-193 / 298-302 | 96-99 / 235 | none |
+| The relay receives on a thread of its own | 2 | 212-218 / 344-419 | 140-145 / 315-356 | 0.3-0.4% / 0.2-0.3% |
+| Both | 2 | 201 / 344-386 | 128 / 319-348 | none |
+| Cubic instead of BBR | 2 | 201-203 / 315-340 | 118-122 / 250-277 | 0.6% / 0.6% |
+| All links 100 Mbps | 1 | | 126 / 197 | 1.1% |
+| All links 100 Mbps, queues of 2,000 | 1 | | 100 / 191 | none |
+| 100 subscribers | 1 | 147 / 199 | 54 / 107 | 0.2% / 1.3% |
+| 100 subscribers, queues of 2,000 | 1 | 147 / 149 | 53 / 55 | none |
+| 400 subscribers, queues of 2,000 | 1 | 153 / 195 | 61 / 138 | none |
+| No limit | 2 | 69-70 / 122-134 | 69-71 / 122-136 | none |
+
+- **Bursts cost about 30 ms of the fast half's p50 and 50 ms of the slow half's**, and 15 to
+  70 ms of the fast half's p99. With 100 subscribers they are the whole tail.
+- **The packets the relay drops at its inbox are not a cause.** A receive thread empties the
+  inbox and the fast half gets slower. The relay's card still drops 87,000 to 140,000 a run,
+  whose cost is not known.
+- **Most of the fast half's p99 comes with load.** With nothing dropped at the links it goes from
+  55 ms at 100 subscribers to 138 at 400 and 235 at 1,600, though the link adds 10 ms to a
+  keyframe. The slow half adds about 40 of that: with every link fast it is 191.
+- **Acknowledgements may be that load; this is not tested.** On these links the relay receives
+  about 255,000 packets a second, against 91,000 without a limit for the same objects, and
+  its Tokio workers use 3.8 cores instead of 1.8. Asking subscribers to acknowledge less
+  often would test it.
+
+An earlier version of this page said that the links' queue length changed nothing. That run was
+faulty: setting the rates after the queue had put it back to 100 packets. The samples and
+scripts of the eighteen runs are in `artifacts/links-delay-2026-12-25`.
 
 ### 2. Is there room?
 
@@ -176,10 +208,10 @@ mixed links above already settle the gate, by a wide margin.
   mixed links; on links that are not shaped it is 106 ms (one run). The simulated link order
   gives 46.
 
-This shows delay to remove, not that sending in another order removes it. Some may come from
-the pool sending a keyframe at once, which overflows a link's queue, and from the packets the
-relay drops at its inbox. Runs aimed at those two come before crediting an order with a gain.
-Not measured: 400 subscribers, 1,600 with one rate for all of 10, 25 or 100 Mbps, and
+This shows delay to remove, not that sending in another order removes it. The runs above say
+that bursts are part of it and that most of the fast half's p99 comes with load, which no
+order is known to remove. Find that cause before crediting an order with a gain.
+Not measured: the ordinary relay at 400 subscribers, 1,600 all at 10 or 25 Mbps, and
 retransmissions, which the relay does not count. The scripts for the full set are in
 `artifacts/room-2026-12-25-setup`.
 
