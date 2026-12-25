@@ -1,9 +1,9 @@
 # Scheduling fan-out by each subscriber's link
 
 Status: stage 1's gate passed on the BlueField-3 testbed on 2026-12-25. The
-packets it lost at the subscribers' network card come from a bug in the pool's send path,
-which is fixed but has yet to be confirmed there, and comes before stage 2. No relay code has changed. The latencies under "What the simulation says" rank
-send orders; they are not measurements of the relay.
+packets it lost at the subscribers' network card came from a bug in the pool's send path,
+which is fixed there. Stage 2 is next. No relay code has changed. The latencies under
+"What the simulation says" rank send orders; they are not measurements of the relay.
 
 ## Objective
 
@@ -83,7 +83,7 @@ Each stage ends at a gate. Stop at the first that fails and go to "If it fails".
   too. See "The gate".
 - [x] Find why the card drops packets on slow links; see "The card's drops".
 - [x] Fix it in the Quinn fork, with a test: `f5df1347`.
-- [ ] Confirm on winterfell01 that the drops stop.
+- [x] Confirm on winterfell01 that the drops stop.
 
 Keyframe p50 / p99 in ms from the check with a relay. 126,030 bytes take 40.3 ms at 25 Mbps
 and, with packet headers, about 104 ms at 10 Mbps:
@@ -141,14 +141,27 @@ needs links that drop, and the ordinary relay never calls `offload_build`.
 - **In a simulation** of one connection at 4 Mbps, one `offload_build` call for a 12,603-byte
   object gave 36,161 datagrams: 9 with data and 36,152 of 33 to 35 bytes. Checking only for
   data never sent, as the fix does, brings the most datagrams at one instant from 49,613 to 428, against 89
-  for the ordinary path, and Quinn's own tests still pass. The testbed has not run the fix.
+  for the ordinary path, and Quinn's own tests still pass.
+- **With the fix the drops stop.** Three runs on the same links, each sampled for 50 seconds,
+  lost no packet at the card, against 3.1 million in the same run before it. No ring was
+  flooded, and the relay's card sent at most 207,000 packets in 65 ms, full-sized ones.
 - **It is not the relay's lost acknowledgements.** The relay drops packets at its inbox in
   these runs, but with a receive thread of its own it dropped none there and the card still
   lost 517,434. Nor is it the links' queue length: 2,000 packets instead of 100 changed nothing.
 
-Results of the pool on links that drop, before the fix, include this bug. With the fix,
-the simulated pool at 4 Mbps, little above the 3.1 Mbps of objects, still sent four times
-what the ordinary path did in all, most of it lost at the link; at 10 Mbps they were alike.
+Results of the pool on links that drop, before the fix, include this bug. With the
+fix, the halves of 10 and 100 Mbps give the following. The ordinary relay's two runs were
+20 seconds each, and disagree; the first came before the links' `ifb` queues were lengthened.
+
+| Relay | Runs | Slow half, keyframe p50 / p99, ms | Fast half, keyframe p50 / p99, ms | Dropped at slow / fast links |
+| --- | --: | --: | --: | --: |
+| Pool | 3 | 229-231 / 302-348 | 123-128 / 231-245 | 1.7-1.8% / 1.1% |
+| Ordinary, first | 1 | 157 / 298 | 129 / 241 | not recorded |
+| Ordinary, second | 1 | 195 / 344 | 176 / 323 | 0.13% / 0.03% |
+
+The pool does not pace, and a keyframe is more packets than a link queues, which may be why
+its links drop more. The relay also still drops 330,000 to 1.1 million received packets a run
+at its inbox, which the ordinary relay hardly does. Stage 2 has to report both.
 
 ### 2. Is there room?
 
