@@ -1,8 +1,8 @@
 # Scheduling fan-out by each subscriber's link
 
-Status: stage 1's gate passed on the BlueField-3 testbed on 2026-12-25. One fault of the
-testbed, packets lost at the subscribers' network card, is open and comes before stage 2.
-No relay code has changed. The latencies under "What the simulation says" rank
+Status: stage 1's gate passed on the BlueField-3 testbed on 2026-12-25. The
+packets it lost at the subscribers' network card come from a bug in the pool's send path,
+which is fixed but has yet to be confirmed there, and comes before stage 2. No relay code has changed. The latencies under "What the simulation says" rank
 send orders; they are not measurements of the relay.
 
 ## Objective
@@ -81,7 +81,9 @@ Each stage ends at a gate. Stop at the first that fails and go to "If it fails".
   rate, and a rate high enough not to matter leaves the unshaped p50 and p99 within the
   spread between runs. Both on winterfell01, with receive offload off in the unshaped runs
   too. See "The gate".
-- [ ] Stop the card's drops on slow links; see "The gate".
+- [x] Find why the card drops packets on slow links; see "The card's drops".
+- [x] Fix it in the Quinn fork, with a test: `f5df1347`.
+- [ ] Confirm on winterfell01 that the drops stop.
 
 Keyframe p50 / p99 in ms from the check with a relay. 126,030 bytes take 40.3 ms at 25 Mbps
 and, with packet headers, about 104 ms at 10 Mbps:
@@ -120,12 +122,33 @@ so each half has 64. Without receive offload the card's 1,024-entry ring dropped
 default, which a keyframe's burst fills, so the links dropped 0.15% of packets at any rate
 and the typical keyframe's p99 rose to 110-115 ms; the shaper lengthens that queue too.
 
-**Open: the card still drops packets when the pool sends to slow links.** With 10 and 100
-Mbps halves it lost 6% of the packets in one 10-second sample, before they reached a link.
-No CPU spent more than a fifth of its time on receiving in the run where that was sampled.
-It lost none with the ordinary relay on the same links, nor with the pool and no limit. The
-cause is not known. Until it is fixed, the pool's results on slow links count losses that
-the links did not cause.
+#### The card's drops
+
+With the pool and halves of 10 and 100 Mbps the card lost up to 6% of the packets, and none
+with the ordinary relay or without a limit. **The pool floods one subscriber at a time with
+empty packets.** `offload_build` (Quinn `bd5a01be`) builds packets while `has_unsent` says
+the stream has data never sent, but `has_unsent` is also true while lost data waits to be
+sent again, which `offload_build` leaves to the driver. So once a stream has lost data
+queued, the pool's next write to it sends the new object and then STREAM frames without
+data until the congestion window is full, tens of thousands or more. It takes loss, so it
+needs links that drop, and the ordinary relay never calls `offload_build`.
+
+- **On the testbed**, samples every 5 ms show all the drops in a few episodes, each under 140 ms.
+  In each, one receive ring of 63 got 27,000 to 63,000 packets, 25 or more times a typical
+  ring, and the card dropped another 130,000 to 770,000. The relay's card sent them: up to
+  457,000 packets in 50 ms, of 121 bytes on average against about 1,200 otherwise. The extra
+  packets on that ring are 73 to 87 bytes; an empty one is about 76.
+- **In a simulation** of one connection at 4 Mbps, one `offload_build` call for a 12,603-byte
+  object gave 36,161 datagrams: 9 with data and 36,152 of 33 to 35 bytes. Checking only for
+  data never sent, as the fix does, brings the most datagrams at one instant from 49,613 to 428, against 89
+  for the ordinary path, and Quinn's own tests still pass. The testbed has not run the fix.
+- **It is not the relay's lost acknowledgements.** The relay drops packets at its inbox in
+  these runs, but with a receive thread of its own it dropped none there and the card still
+  lost 517,434. Nor is it the links' queue length: 2,000 packets instead of 100 changed nothing.
+
+Results of the pool on links that drop, before the fix, include this bug. With the fix,
+the simulated pool at 4 Mbps, little above the 3.1 Mbps of objects, still sent four times
+what the ordinary path did in all, most of it lost at the link; at 10 Mbps they were alike.
 
 ### 2. Is there room?
 
