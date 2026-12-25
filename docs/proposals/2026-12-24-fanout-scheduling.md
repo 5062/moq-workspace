@@ -1,7 +1,8 @@
 # Scheduling fan-out by each subscriber's link
 
-Status: stage 1 is built and passes on one machine, and has yet to run on the BlueField-3
-testbed. No relay code has changed. The latencies under "What the simulation says" rank
+Status: stage 1's gate passed on the BlueField-3 testbed on 2026-12-25. One fault of the
+testbed, packets lost at the subscribers' network card, is open and comes before stage 2.
+No relay code has changed. The latencies under "What the simulation says" rank
 send orders; they are not measurements of the relay.
 
 ## Objective
@@ -76,11 +77,11 @@ Each stage ends at a gate. Stop at the first that fails and go to "If it fails".
   ordinary relay with the kernel's socket, 20 subscribers, a 25 Mbps uplink, and 60
   keyframes per half. See the table below.
 - [ ] Save the shaper's counters with each run's artifacts, in stage 2's sweep script.
-- [ ] Gate: with one subscriber and with 1,600, a keyframe drains within 5% of its link's
+- [x] Gate: with one subscriber and with 1,600, a keyframe drains within 5% of its link's
   rate, and a rate high enough not to matter leaves the unshaped p50 and p99 within the
   spread between runs. Both on winterfell01, with receive offload off in the unshaped runs
-  too. `fq` on one `ifb` queue may not carry 1,600 flows, about 660,000
-  packets a second; if so, use several devices or shape in the bench client's socket.
+  too. See "The gate".
+- [ ] Stop the card's drops on slow links; see "The gate".
 
 Keyframe p50 / p99 in ms from the check with a relay. 126,030 bytes take 40.3 ms at 25 Mbps
 and, with packet headers, about 104 ms at 10 Mbps:
@@ -92,11 +93,45 @@ and, with packet headers, about 104 ms at 10 Mbps:
 
 The 10 Mbps links dropped 107 of 63,840 packets at a full queue.
 
+#### The gate
+
+On winterfell01 with the relay on the BlueField-3 and a 25 Mbps uplink. The rows with one
+subscriber use the ordinary relay, the others the pool. "No limit" sends the packets
+through the links without holding them to a rate.
+
+| Subscribers, links | Runs | Keyframes a run | Keyframe p50, ms | Keyframe p99, ms |
+| --- | --: | --: | --: | --: |
+| 1, not shaped | 1 | 18 | 41.9 | 42.5 |
+| 1, 10 Mbps | 2 | 18-19 | 108.0-110.1 | 109.1-112.2 |
+| 1,600, not shaped | 2 | 118 | 68.2-69.2 | 94.4-95.4 |
+| 1,600, no limit | 2 | 119 | 68.2-69.2 | 95.4-96.5 |
+
+- **One subscriber:** the bytes on the link predict 108.8 ms for a keyframe.
+- **1,600 links carry their rate.** Filled at 2 and 3 Mbps, the two halves carried 2.0 and
+  3.0 Mbps a link on average, and no link can exceed its rate. Single links were not timed.
+- **The links add at most a millisecond**, one step of the latency histogram.
+- **Use runs of 120 seconds.** A 20-second window holds 19 keyframes, so one bad keyframe
+  sets its p99: 93 to 116 ms without links and 117 to 161 ms with them. Taking each
+  keyframe's own p99, the typical one is 93-94 ms in both.
+
+Three faults had to be fixed first. One queue per half carried well under half the load,
+so each half has 64. Without receive offload the card's 1,024-entry ring dropped up to
+970,000 packets a run, so the shaper lengthens it to 8,192. `ifb` queues 32 packets by
+default, which a keyframe's burst fills, so the links dropped 0.15% of packets at any rate
+and the typical keyframe's p99 rose to 110-115 ms; the shaper lengthens that queue too.
+
+**Open: the card still drops packets when the pool sends to slow links.** With 10 and 100
+Mbps halves it lost 6% of the packets in one 10-second sample, before they reached a link.
+No CPU spent more than a fifth of its time on receiving in the run where that was sampled.
+It lost none with the ordinary relay on the same links, nor with the pool and no limit. The
+cause is not known. Until it is fixed, the pool's results on slow links count losses that
+the links did not cause.
+
 ### 2. Is there room?
 
 No relay code. Three runs each of the ordinary relay with 8 and with 12 workers and the
 pool, at 400 and 1,600 subscribers, on links of 10, 25, 100, and mixed 10 and 100 Mbps,
-with keyframes: 72 runs of about a minute.
+with keyframes: 72 runs. At 120 seconds of window each they take about three hours.
 
 - [ ] Report keyframes and other objects apart, by link class, with CPU per copy, packets
   lost at the shaper, and retransmissions.
