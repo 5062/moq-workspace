@@ -2,9 +2,9 @@
 
 Status: stage 1's gate passed on the BlueField-3 testbed on 2026-12-25. The
 packets it lost at the subscribers' network card came from a bug in the pool's send path,
-which is fixed there. Stage 2's gate passed on the runs made there. Stage 3 is next. No
-relay code has changed. The latencies under "What the simulation says" rank send orders;
-they are not measurements of the relay.
+which is fixed there. Stage 2's gate passed on the runs made there. Stage 3 is next. The
+only relay change so far asks subscribers to acknowledge less often. The latencies under
+"What the simulation says" rank send orders; they are not measurements of the relay.
 
 ## Objective
 
@@ -195,8 +195,8 @@ An earlier version of this page said that the links' queue length changed nothin
 faulty: setting the rates after the queue had put it back to 100 packets. The samples and
 scripts of the eighteen runs are in `artifacts/links-delay-2026-12-25`.
 
-**Acknowledgements are most of the pool's load delay.** A test patch, not committed, has the
-relay ask its subscribers, through QUIC's acknowledgement frequency extension, to acknowledge
+**Acknowledgements are most of the pool's load delay.** A test patch, since made
+the setting `--server-quic-ack-packets`, has the relay ask its subscribers, through QUIC's acknowledgement frequency extension, to acknowledge
 once in 10 packets or 5 ms, or once in 40 or 10 ms. By default Quinn does so for every other
 packet, or for each batch that it receives. Fifteen runs of 60 seconds with one binary, 1,600
 subscribers, halves of 10 and 100 Mbps, keyframe p50 / p99 in ms:
@@ -246,8 +246,9 @@ retransmissions, which the relay does not count. The scripts for the full set ar
 The pool learns to send a frame that is still arriving. This is the SFU-order relay that
 stage 4 must beat, and worth keeping by itself.
 
-- [ ] First, a relay setting that asks subscribers to acknowledge less often, from the test
-  patch above, so that the pool compared against has it.
+- [x] First, a relay setting that asks subscribers to acknowledge less often, from the test
+  patch above, so that the pool compared against has it: `--server-quic-ack-packets`, 40 in
+  the pool's profile and off elsewhere.
 - [ ] `model/group.rs`: `serve_parked` also reads the group's `partial` frame, up to
   `FrameBuf::written`. Writing part of a frame notifies the pool; at present only
   completed frames do.

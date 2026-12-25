@@ -13,6 +13,10 @@
 # - `QUINN_DPDK_RECEIVE_TURN_US`: receive on the tokio workers, for up to 500 us at a
 #   time, instead of on a thread. The pool leaves the workers time for it, and it
 #   costs less CPU. The relay without the pool drops packets this way.
+# - `--server-quic-ack-packets`: on slow links, receiving acknowledgements costs half
+#   of the workers' CPU and delays the pool's keyframes. Only this profile sets it: the
+#   relay without the pool got slower with fewer
+#   (docs/proposals/2026-12-24-fanout-scheduling.md, stage 1).
 checkout = "relays/moq-dev-moq"
 # Relay host setup, once, on the DPU (its checkout is /home/jmp7jv/moq-workspace):
 #   mkdir -m 700 ~/moq-caps && cp /usr/bin/setpriv ~/moq-caps/
@@ -27,6 +31,7 @@ relay_args = [
   "--server-version", "{protocol}",
   "--tls-generate", "localhost",
   "--auth-public", "",
+  "--server-quic-ack-packets", "40",
 ]
 # The relay reads its qlog directory from a flag rather than `QLOGDIR`.
 relay_qlog_args = ["--server-quic-qlog", "{qlog}"]
