@@ -187,14 +187,40 @@ otherwise, keyframe p50 / p99 in ms:
 - **Most of the fast half's p99 comes with load.** With nothing dropped at the links it goes from
   55 ms at 100 subscribers to 138 at 400 and 235 at 1,600, though the link adds 10 ms to a
   keyframe. The slow half adds about 40 of that: with every link fast it is 191.
-- **Acknowledgements may be that load; this is not tested.** On these links the relay receives
-  about 255,000 packets a second, against 91,000 without a limit for the same objects, and
-  its Tokio workers use 3.8 cores instead of 1.8. Asking subscribers to acknowledge less
-  often would test it.
+- **Acknowledgements look like that load.** On these links the relay receives about 255,000
+  packets a second, against 91,000 without a limit for the same objects, and its Tokio
+  workers use 3.8 cores instead of 1.8. The next runs test it.
 
 An earlier version of this page said that the links' queue length changed nothing. That run was
 faulty: setting the rates after the queue had put it back to 100 packets. The samples and
 scripts of the eighteen runs are in `artifacts/links-delay-2026-12-25`.
+
+**Acknowledgements are most of the pool's load delay.** A test patch, not committed, has the
+relay ask its subscribers, through QUIC's acknowledgement frequency extension, to acknowledge
+once in 10 packets or 5 ms, or once in 40 or 10 ms. By default Quinn does so for every other
+packet, or for each batch that it receives. Fifteen runs of 60 seconds with one binary, 1,600
+subscribers, halves of 10 and 100 Mbps, keyframe p50 / p99 in ms:
+
+| Relay | Links queue | Acknowledge once in | Runs | Slow half | Fast half | Relay receives, packets/s | Cores |
+| --- | --: | --: | --: | --: | --: | --: | --: |
+| Pool | 2,000 | default | 2 | 184-187 / 277-294 | 95-99 / 206-226 | 257,000 | 6.4-6.5 |
+| Pool | 2,000 | 10 | 2 | 170 / 199-229 | 80-81 / 121-143 | 111,000 | 5.2 |
+| Pool | 2,000 | 40 | 2 | 172 / 195 | 76-78 / 104-105 | 61,000 | 4.7 |
+| Pool | 100 | default | 1 | 233 / 323 | 130 / 258 | 253,000 | 6.5 |
+| Pool | 100 | 10 | 2 | 212 / 250-252 | 107-108 / 134-143 | 110,000 | 5.3 |
+| Pool | 100 | 40 | 2 | 214 / 239-298 | 101 / 112-180 | 61,000 | 4.7-4.8 |
+| Ordinary | 2,000 | default | 2 | 166-184 / 310-411 | 133-164 / 245-403 | 305,000 | 8.7 |
+| Ordinary | 2,000 | 10 | 2 | 182-191 / 386-415 | 140-147 / 847-864 | 141,000 | 8.8 |
+
+- With links that queue 2,000 packets, one in 40 leaves the fast half where the link alone
+  would put it: 10 ms above the p50 without a limit.
+- The relay's card and inbox also nearly stop dropping, from 515,000-599,000 packets a
+  run to under 5,000. So these runs do not say whether handling the acknowledgements or
+  losing them is what costs the time.
+- **The ordinary relay gets worse**, 847 and 864 ms against 245 and 403. The cause is not
+  known, so the request belongs to the pool only for now.
+- It needs subscribers that support the extension. Loss other than at the links' queues was
+  not tested. Samples, scripts, and the patch are in `artifacts/links-acks-2026-12-25`.
 
 ### 2. Is there room?
 
@@ -208,9 +234,9 @@ mixed links above already settle the gate, by a wide margin.
   mixed links; on links that are not shaped it is 106 ms (one run). The simulated link order
   gives 46.
 
-This shows delay to remove, not that sending in another order removes it. The runs above say
-that bursts are part of it and that most of the fast half's p99 comes with load, which no
-order is known to remove. Find that cause before crediting an order with a gain.
+This shows delay to remove, not that sending in another order removes it. Most of it goes
+without one: when subscribers acknowledge once in 40 packets, the pool's p99 is 112 and 180 ms
+in two runs. That still passes, by less, and is what an order has to beat.
 Not measured: the ordinary relay at 400 subscribers, 1,600 all at 10 or 25 Mbps, and
 retransmissions, which the relay does not count. The scripts for the full set are in
 `artifacts/room-2026-12-25-setup`.
@@ -220,6 +246,8 @@ retransmissions, which the relay does not count. The scripts for the full set ar
 The pool learns to send a frame that is still arriving. This is the SFU-order relay that
 stage 4 must beat, and worth keeping by itself.
 
+- [ ] First, a relay setting that asks subscribers to acknowledge less often, from the test
+  patch above, so that the pool compared against has it.
 - [ ] `model/group.rs`: `serve_parked` also reads the group's `partial` frame, up to
   `FrameBuf::written`. Writing part of a frame notifies the pool; at present only
   completed frames do.
@@ -231,7 +259,7 @@ stage 4 must beat, and worth keeping by itself.
   short write partway is finished by the publisher, and an abort partway resets.
 - [ ] Gate: at 1,600 subscribers on 25 Mbps links, keyframe p99 is at least 30% below both
   the pool's and the ordinary relay's, and other objects' p99 is no worse. Measure all
-  three in the same session.
+  three in the same session, the pool with and without fewer acknowledgements.
 
 ### 4. Link order
 
