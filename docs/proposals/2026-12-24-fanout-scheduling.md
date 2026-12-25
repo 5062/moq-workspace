@@ -2,8 +2,9 @@
 
 Status: stage 1's gate passed on the BlueField-3 testbed on 2026-12-25. The
 packets it lost at the subscribers' network card came from a bug in the pool's send path,
-which is fixed there. Stage 2 is next. No relay code has changed. The latencies under
-"What the simulation says" rank send orders; they are not measurements of the relay.
+which is fixed there. Stage 2's gate passed on the runs made there. Stage 3 is next. No
+relay code has changed. The latencies under "What the simulation says" rank send orders;
+they are not measurements of the relay.
 
 ## Objective
 
@@ -76,7 +77,7 @@ Each stage ends at a gate. Stop at the first that fails and go to "If it fails".
 - [x] Check it with a relay, in a network namespace on the development machine: the
   ordinary relay with the kernel's socket, 20 subscribers, a 25 Mbps uplink, and 60
   keyframes per half. See the table below.
-- [ ] Save the shaper's counters with each run's artifacts, in stage 2's sweep script.
+- [ ] Save the shaper's counters with each run's artifacts, in stage 3's runs.
 - [x] Gate: with one subscriber and with 1,600, a keyframe drains within 5% of its link's
   rate, and a rate high enough not to matter leaves the unshaped p50 and p99 within the
   spread between runs. Both on winterfell01, with receive offload off in the unshaped runs
@@ -161,19 +162,26 @@ fix, the halves of 10 and 100 Mbps give the following. The ordinary relay's two 
 
 The pool does not pace, and a keyframe is more packets than a link queues, which may be why
 its links drop more. The relay also still drops 330,000 to 1.1 million received packets a run
-at its inbox, which the ordinary relay hardly does. Stage 2 has to report both.
+at its inbox, which the ordinary relay hardly does.
 
 ### 2. Is there room?
 
-No relay code. Three runs each of the ordinary relay with 8 and with 12 workers and the
-pool, at 400 and 1,600 subscribers, on links of 10, 25, 100, and mixed 10 and 100 Mbps,
-with keyframes: 72 runs. At 120 seconds of window each they take about three hours.
+Yes. The 72 runs planned here, of the ordinary relay with 8 and 12 workers and the pool at
+400 and 1,600 subscribers on four sets of links, were dropped on 2026-12-25: the runs on
+mixed links above already settle the gate, by a wide margin.
 
-- [ ] Report keyframes and other objects apart, by link class, with CPU per copy, packets
-  lost at the shaper, and retransmissions.
-- [ ] Gate: on mixed links at 1,600 subscribers, the better relay's keyframe p99 for the
-  fast half is at least 60 ms. The simulated link order gives 46, so less than that
-  leaves too little to win.
+- [x] Gate: on mixed links at 1,600 subscribers, the better relay's keyframe p99 for the
+  fast half is at least 60 ms. It is 231-245 ms for the pool (three runs) and 241 and 323 ms
+  for the ordinary relay with 8 workers (two runs). With 12 workers it was not run on
+  mixed links; on links that are not shaped it is 106 ms (one run). The simulated link order
+  gives 46.
+
+This shows delay to remove, not that sending in another order removes it. Some may come from
+the pool sending a keyframe at once, which overflows a link's queue, and from the packets the
+relay drops at its inbox. Runs aimed at those two come before crediting an order with a gain.
+Not measured: 400 subscribers, 1,600 with one rate for all of 10, 25 or 100 Mbps, and
+retransmissions, which the relay does not count. The scripts for the full set are in
+`artifacts/room-2026-12-25-setup`.
 
 ### 3. Start early
 
@@ -190,7 +198,8 @@ stage 4 must beat, and worth keeping by itself.
 - [ ] Unit tests beside the present `fan_out_*` ones: parts add up to the same bytes, a
   short write partway is finished by the publisher, and an abort partway resets.
 - [ ] Gate: at 1,600 subscribers on 25 Mbps links, keyframe p99 is at least 30% below both
-  the pool's and the ordinary relay's, and other objects' p99 is no worse.
+  the pool's and the ordinary relay's, and other objects' p99 is no worse. Measure all
+  three in the same session.
 
 ### 4. Link order
 
