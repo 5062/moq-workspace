@@ -20,8 +20,9 @@ sudo ip -n $a link set veth0 up
 sudo ip -n $b link set veth0 up
 sudo ip netns exec $b ethtool -K veth0 gro on
 
-exec 3> >(sudo ip netns exec $b "$script" veth0 10.99.0.1 1 2)
+exec 3> >(sudo ip netns exec $b "$script" veth0 10.99.0.1 7 7)
 for _ in $(seq 50); do sudo ip -n $b link show shape-odd up 2>/dev/null | grep -q . && break; sleep 0.1; done
+printf "0 0\n100000 1\n1 2\n" >&3  # no limit, a rate it refuses, and the ones to check
 sleep 0.5
 sudo ip netns exec $b python3 - "$a" <<'P'
 import resource, socket, struct, subprocess, sys, time
