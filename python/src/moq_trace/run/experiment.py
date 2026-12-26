@@ -19,6 +19,7 @@ from .capture import Capture, CaptureSession
 from .commands import commands
 from .config import ExperimentConfig
 from .placement import Placement
+from .provenance import write_record
 from .ssh import SshPool
 
 _log = logging.getLogger(__name__)
@@ -136,12 +137,16 @@ def _warn_missing_groups(database: pathlib.Path) -> None:
         _log.warning("steady-state groups are missing: %s", ", ".join(map(str, missing)))
 
 
-async def run(config: ExperimentConfig, pool: SshPool) -> pathlib.Path:
+async def run(
+    config: ExperimentConfig, pool: SshPool, workspace: pathlib.Path = pathlib.Path(__file__).parent
+) -> pathlib.Path:
     """Capture, analyze, and optionally render one workload.
 
     `pool` holds the ssh connections, so runs that share it log in to each
-    remote host once. Returns the analysis database, or the run directory
-    holding the peers' logs when tracing is off.
+    remote host once. `workspace` is a directory in the checkout whose state the
+    run records, which is the runner's own unless a suite names another. Returns
+    the analysis database, or the run directory holding the peers' logs when
+    tracing is off.
     """
 
     output = config.output.resolve()
@@ -156,6 +161,7 @@ async def run(config: ExperimentConfig, pool: SshPool) -> pathlib.Path:
     if tls.needs_certificate(config):
         tls.generate_certificate(output)
     command = commands(config, placement, await placement.peer_cpus())
+    await write_record(config, placement, command, workspace)
     capture = await _capture(config, command, placement)
     if capture.trace is None:
         if capture.monitoring is not None:

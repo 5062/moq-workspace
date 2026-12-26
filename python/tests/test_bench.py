@@ -94,7 +94,7 @@ class BenchTests(unittest.TestCase):
         remote = SUITE.model_copy(update={"repository": "https://example.com/ws.git", "submodules": ("toolkit",)})
         peer = {"ssh": "me@peer.example", "checkout": "~/ws"}
 
-        async def run(config, _pool):
+        async def run(config, _pool, _workspace):
             return config.output
 
         with (
@@ -224,7 +224,7 @@ class BenchTests(unittest.TestCase):
                 (root / binary).touch()
             sweep = bench.Sweep("subscribers", (1, 4))
 
-            async def run(config, _pool):
+            async def run(config, _pool, _workspace):
                 if config.output.parent.name == "beta" and config.subscribers == 4:
                     raise RuntimeError("relay exited")
                 config.output.mkdir(parents=True)
@@ -336,7 +336,7 @@ class SuiteTests(unittest.TestCase):
             (root / "a/bin/alpha").parent.mkdir(parents=True)
             (root / "a/bin/alpha").touch()
 
-            async def run(config, _pool):
+            async def run(config, _pool, _workspace):
                 return config.output
 
             with mock.patch("moq_trace.run.experiment.run", side_effect=run) as runner:

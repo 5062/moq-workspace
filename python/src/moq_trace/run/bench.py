@@ -292,7 +292,8 @@ async def bench(
             label = name if sweep is None else f"{name} {sweep.dimension}={value}"
             _log.info("[%d/%d] %s", index, len(runs), label)
             try:
-                results.append(BenchResult(relay=name, label=label, value=value, path=await run(config, pool)))
+                path = await run(config, pool, suite.root)
+                results.append(BenchResult(relay=name, label=label, value=value, path=path))
             # Broad on purpose: one relay's failure, even a bug, must not cost the
             # relays after it their runs.
             except Exception as error:
