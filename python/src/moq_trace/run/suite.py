@@ -40,22 +40,25 @@ class Suite(StrictModel):
     root: pathlib.Path = pathlib.Path(".")
 
 
+def git(directory: pathlib.Path, *args: str) -> str:
+    """The output of a git command that only reads the checkout holding `directory`."""
+
+    try:
+        # Without optional locks, so reading never gets in the way of git commands running beside it.
+        command = ["git", "--no-optional-locks", "-C", str(directory), *args]
+        return subprocess.run(command, check=True, capture_output=True).stdout.decode(errors="replace")
+    except (OSError, subprocess.CalledProcessError) as error:
+        detail = (getattr(error, "stderr", None) or b"").decode(errors="replace").strip() or error
+        raise ValueError(f"git {args[0]} failed in {directory}: {detail}") from error
+
+
 def revision(suite: Suite) -> str:
     """The commit the suite's checkout is at, which remote hosts are brought to.
 
     Uncommitted changes are not seen by the hosts, which build the commit.
     """
 
-    def git(*args: str) -> str:
-        try:
-            return subprocess.run(
-                ["git", "-C", str(suite.root), *args], check=True, capture_output=True, text=True
-            ).stdout
-        except (OSError, subprocess.CalledProcessError) as error:
-            detail = getattr(error, "stderr", "") or error
-            raise ValueError(f"cannot read the commit of {suite.root}: {detail}") from error
-
-    return git("rev-parse", "HEAD").strip()
+    return git(suite.root, "rev-parse", "HEAD").strip()
 
 
 def load(path: pathlib.Path | None = None) -> Suite:

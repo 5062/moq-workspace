@@ -284,6 +284,43 @@ statistics, separate from the QUIC-declared losses in qlog. Wire validation stil
 rejects captures with reported drops. QUIC-declared loss is the sender's recovery
 decision and can be spurious; it is not a direct measurement of path loss.
 
+### What a run measured
+
+Every run writes `run.json` into its directory before the relay starts, traced or
+not, local or remote. It ties the result to code and settings:
+
+- `binaries` gives each role's program with its host and SHA-256, and the
+  workspace commit it was built from in `revision`. A launcher such as `setpriv`
+  is looked through, to the program after `--`.
+- `settings` is the full experiment configuration: the relay's launch settings
+  from its profile and the workload, defaults included.
+- `workspace` is the controller's checkout: its `commit`, each submodule's commit,
+  the `diff` of uncommitted changes, and the paths of `untracked` files. Both are
+  empty for a clean workspace. A submodule with `checked_out: false` is listed at
+  its pin.
+
+`revision` is known only when the run itself synchronized the checkout and built
+the binary in it with the suite's or profile's command. Otherwise it is null and
+`revision_unknown` says why: a local binary, which the runner never builds, a host
+that was not synchronized, a skipped or replaced build, or a binary outside the
+checkout. `workspace` then says what was checked out, not what the binary holds;
+only the hash identifies it. A synchronized host builds the commit alone, so the
+`diff` is not part of its binaries.
+
+The diff is a list of lines, relative to the commit and its submodule pins, so it
+includes submodule commits that are not pinned yet. Print it as a patch with:
+
+```sh
+jq -r '.workspace.diff[]' run.json
+```
+
+Untracked files are named but not saved; `git add -N FILE` puts a new file into the
+diff. Values of environment settings whose names look like secrets, and a login in
+the `sync` repository URL, are replaced by `<redacted>`. The diff is verbatim, so
+keep secrets out of tracked files. `workspace` is null, with a warning, when the
+suite is not in a git checkout. A reader must reject a `schema_version` it does not
+know.
+
 ## Capture and analysis
 
 From the workspace root, build the native CTF reader before analyzing captures:

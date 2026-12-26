@@ -1,12 +1,34 @@
 from __future__ import annotations
 
+import os
 import pathlib
 import shlex
+import subprocess
 
 from moq_trace.capture import hosts, local
 from moq_trace.metadata import CommandSet, Counts, Processes, RunMetadata, TransportCapabilities, Window, Workload
 from moq_trace.run import placement, ssh
 from moq_trace.run.config import ExperimentConfig, HostConfig
+
+
+def git(directory: pathlib.Path, *args: str) -> str:
+    # Local file remotes stand in for the hosting service; git refuses them as
+    # submodule sources unless the file protocol is allowed.
+    command = ["git", "-c", "protocol.file.allow=always", "-c", "init.defaultBranch=main", *args]
+    environment = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com"}
+    environment |= {"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    result = subprocess.run(command, cwd=directory, check=True, capture_output=True, text=True, env=environment)
+    return result.stdout.strip()
+
+
+def repository(directory: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
+    directory.mkdir(parents=True)
+    git(directory, "init", "--quiet")
+    for name, text in files.items():
+        (directory / name).write_text(text)
+    git(directory, "add", ".")
+    git(directory, "commit", "--quiet", "-m", "initial")
+    return directory
 
 
 def placement_for(config: ExperimentConfig, output: pathlib.Path | None = None) -> placement.Placement:
