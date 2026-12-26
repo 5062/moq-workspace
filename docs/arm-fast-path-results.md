@@ -211,6 +211,197 @@ The runs are `artifacts/perf-2026-12-23-bf3-fast8-s400-notrace`,
 - **It lives in forks** of quinn, web-transport, and moq-dev, behind moq-net's `trace`
   feature.
 
+## Sealing on the crypto engine, and a packet cache
+
+2026-12-26. A prototype seals the pool's packets on the BlueField-3's crypto engine
+through DPDK, in the buffers they are sent from. It costs 7–10% less Arm CPU a copy than
+software sealing, once each packet is flushed from the core's cache before it is posted.
+Both have a packet-buffer cache for each sending thread, which saved software 8% first.
+
+CPU per copy in µs, 16 KiB objects, untraced. 400 is the median of three interleaved
+runs, 100 and 1,600 are two each:
+
+| Subscribers | Sealing | Total | Pool threads | Tokio workers | p50, ms | p99, ms |
+| --: | --- | --: | --: | --: | --: | --: |
+| 100 | software | 67.5, 67.5 | 30.7, 30.7 | 36.8, 36.8 | 1.00, 1.02 | 1.44, 1.54 |
+| 100 | engine, no flush | 66.8, 68.2 | 28.1, 28.8 | 38.8, 39.5 | 1.01, 1.02 | 1.46, 1.64 |
+| 100 | engine | 61.1, 61.9 | 25.4, 25.4 | 35.6, 36.5 | 1.02, 1.02 | 1.46, 1.67 |
+| 400 | software | 60.6 | 30.6 | 30.0 | 1.72 | 3.11 |
+| 400 | software, flush | 63.8 | 35.0 | 28.9 | 1.75 | 3.05 |
+| 400 | engine, no flush | 60.7 | 27.6 | 33.0 | 1.72 | 3.15 |
+| 400 | engine | 54.5 | 24.5 | 30.0 | 1.70 | 3.57 |
+| 1,600 | software | 60.9, 61.3 | 31.2, 31.3 | 29.6, 30.1 | 4.13, 4.16 | 10.8, 11.1 |
+| 1,600 | engine, no flush | 61.5, 62.0 | 28.4, 28.4 | 33.1, 33.6 | 3.96, 4.03 | 10.6, 10.8 |
+| 1,600 | engine | 57.0, 57.1 | 26.1, 26.1 | 30.9, 31.0 | 3.83, 3.83 | 10.6, 10.8 |
+
+- **The packet cache saves software 5.6 µs a copy at 400**, 60.7 against 66.3 on 2026-12-25.
+  The shared pool hands out the buffer unused for longest, so every packet was written to
+  memory the CPU no longer had cached. `rte_thread_register` gives a thread DPDK's
+  per-thread cache, which hands out the buffers its own queue last freed.
+- **Without the flush the engine saved nothing**, because the Tokio workers cost about
+  3 µs more a copy and the pool threads 3 µs more than they need. The engine was
+  overwriting packets whose lines a core had just written and still held.
+- **The polling thread does some of the engine's collecting**, 2–9% of the packets with the
+  flush, and that is not in these figures, so they favour the engine slightly.
+- The engine sealed up to 26 million packets a run and failed none. A connection gets its
+  engine key after its first key update, within 1,000 packets.
+
+How the cause was found, with software sealing and one thing added to each copy. These
+relays have the packet cache; the last three rows have probes, which add about 3 µs to the
+workers' 30:
+
+| Added on the pool threads | Tokio workers, µs a copy more |
+| --- | --: |
+| The same work for the engine, on spare buffers no core wrote | 0 |
+| The same, on spare buffers the thread first wrote | 5.7 |
+| Writing the spare buffers, with no engine work | 0 |
+| The second row, flushing each buffer (`dc civac`) before posting it | 0 |
+| Waiting 6.6 µs, holding the connection's lock | 0 |
+
+So neither the engine's memory traffic nor the extra writes do it alone, nor a longer hold
+of the lock. The workers take in the same datagrams in the same number of polls and sleeps,
+wait no more for locks, and compute as fast, and keeping them off the pool's cores leaves
+2.7 µs of the 3.3. That taking those lines back from the cores' caches is what delays the
+other cores is inferred from this. No counter readable on the card shows it, and which of
+the workers' memory accesses wait was not found. Memory reads do not explain it: they rise
+with the flush.
+
+Not covered: joins, keyframes, slow links, and the cost of the flush's extra memory traffic
+to anything else on the card. p99 at 400 was higher with the engine, 3.28–3.67 ms against
+3.05–3.80. One of the two engine runs at 1,600 dropped 109 incoming packets
+while subscribers joined. The hosts'
+socket buffers were left as they were, since setting them needs sudo; the relay's DPDK
+socket does not use them. The relays measured switch the flush with an environment
+variable, which the code on quinn's `dpdk-engine-seal` branch does not have; it always
+flushes. Runs, probes, and scripts:
+`artifacts/engine-seal-2026-12-25` and `artifacts/engine-cause-2026-12-26`.
+
+## Sealing on the crypto engine without copying the object
+
+2026-12-26. With `QUINN_DPDK_ENGINE=1` the relay drives the engine itself, from the pool's
+Arm cores, and costs 16–22% less Arm CPU a copy than software sealing and 7–17% less than
+the engine through DPDK above.
+
+Two things differ from the DPDK path:
+
+- **The object is copied once for each sending thread**, not once for each subscriber. A
+  subscriber's packet has its own header and first few bytes, and the engine joins them to the
+  shared rest through a memory key made when the relay starts.
+- **The header is protected before the packet is sealed**, from the first 19 bytes of the
+  payload and the key, so no core touches the packet afterwards. The NIC sends the finished
+  header and the engine's output as one frame.
+
+CPU per copy in µs, 16 KiB objects, untraced, one relay binary in three settings. 400 is the
+median of three interleaved runs, 100 and 1,600 are two each:
+
+| Subscribers | Sealing | Total | Pool threads | Tokio workers | p50, ms | p99, ms |
+| --: | --- | --: | --: | --: | --: | --: |
+| 100 | software | 66.5, 66.7 | 30.0, 30.5 | 36.5, 36.1 | 1.01, 0.98 | 1.44, 1.43 |
+| 100 | engine through DPDK | 60.7, 59.1 | 24.4, 24.2 | 36.3, 34.9 | 0.99, 1.01 | 1.43, 1.38 |
+| 100 | engine, shared object | 56.0, 55.1 | 19.5, 18.9 | 36.5, 36.1 | 0.98, 0.97 | 1.39, 1.36 |
+| 400 | software | 60.0 | 30.4 | 29.6 | 1.70 | 3.21 |
+| 400 | engine through DPDK | 54.3 | 24.3 | 30.0 | 1.70 | 3.18 |
+| 400 | engine, shared object | 47.8 | 18.2 | 29.6 | 1.67 | 3.18 |
+| 1,600 | software | 61.2, 60.8 | 31.2, 31.2 | 30.0, 29.6 | 4.13, 4.16 | 10.5, 10.9 |
+| 1,600 | engine through DPDK | 56.3, 56.8 | 25.7, 26.0 | 30.7, 30.7 | 3.80, 3.80 | 10.8, 10.4 |
+| 1,600 | engine, shared object | 47.5, 47.4 | 18.4, 18.3 | 29.1, 29.1 | 3.64, 3.60 | 10.8, 10.2 |
+
+- **Preparing headers early was not enough.** With each subscriber's packets still copied, and
+  the header protection mask computed by a whole AEAD call, this path cost 54.8 µs at 400, the
+  same as DPDK's. Timers on it gave 1.9 µs a copy to copying the packets into the engine's
+  memory and 4.0 to the masks; AES instructions took the masks to 2.2.
+- **The workers' cost does not change**, so it is now over 60% of the total.
+- **The polling thread's part is not in these figures**: it collected 2–6% of the packets at
+  400 and 1,600, and 16–18% at 100, against 9% there through DPDK.
+- **p99.9 at 400** was 5.6, 6.0 and 11.7 ms, against 3.5, 5.4 and 6.1 in software.
+
+Checks: 1,360 packets on 17 lanes with 128- and 256-bit keys, header lengths of 9–21 bytes
+and a 19-byte payload had the ciphertext, tag and protected header that OpenSSL gives. The
+engine sealed up to 26 million packets a run and failed none. With 1,600 subscribers and a
+relay that logs each loss Quinn declares, one run in each engine setting lost none of its
+26 million packets, so none was corrupted on the way. That run cost 47.8 µs a copy, against
+55.9 through DPDK and 60.9 in software.
+
+Limits:
+
+- It needs a BlueField-3 and `CAP_SYS_RAWIO`. DPDK's port 0 on this card is its physical
+  function, not the scalable function that the EAL arguments name, so the relay adds a switch
+  rule for each of its send queues.
+- Each lane keeps up to 256 whole objects alive, until other data takes their place.
+- Two of the three runs at 1,600 dropped incoming packets, once each: 1,055 as subscribers
+  joined and 1,604 some 16 s later. The other two settings dropped none here, though
+  earlier software runs had such drops too. The cause was not looked for.
+- Keyframes, joins in mid-stream, slow links, and relaying without the pool were not measured.
+
+Runs: `artifacts/prepared-relay-2026-12-25`. In a relay profile, the setting goes in
+`relay_env`, and the EAL arguments do not name the crypto class.
+
+### Acknowledgements without waking a task
+
+2026-12-26. The workers' 30 µs a copy were mostly spent waking each connection's task for its
+acknowledgements and handling them. Now a connection that sends from a pool thread keeps small
+packets (100 bytes or less) queued until its next send there, which handles them first. This
+applies to every `write_chunks_now`, with or without the engine.
+
+- **The connection's timer runs up to 25 ms late while it waits**, which leaves time for the
+  next send at 30 frames a second. A send moves the timer without waking the task. If no send
+  comes, the task takes in what waited within 75 ms.
+- **An acknowledgement that shows a loss should not wait.** It cannot be read before it is
+  decrypted, but it lists one more range than the one before, so it is 2 bytes or more longer.
+  One that grew that much wakes the task. Guessing wrong costs a wakeup, or the wait.
+- **Nothing waits** while the connection has data to send, owes the peer an acknowledgement, or
+  has a packet that looks lost.
+
+CPU per copy in µs, 16 KiB objects, engine with the shared object. Each number is one run.
+Loss is artificial, on the packets the pool sends:
+
+| Subscribers | Packets lost | Acknowledgements | Total | Pool threads | Tokio workers | p99, ms | p99.9, ms |
+| --: | --: | --- | --: | --: | --: | --: | --: |
+| 100 | none | wake the task | 55.6 | 19.1 | 36.5 | 1.4 | 1.6 |
+| 100 | none | next send | 41.1 | 22.6 | 18.4 | 1.4 | 2.2 |
+| 400 | none | wake the task | 48.8, 48.2 | 18.3, 18.0 | 30.4, 30.2 | 3.1, 3.2 | 12.1, 10.2 |
+| 400 | none | next send | 35.6, 35.5 | 20.6, 21.0 | 15.0, 14.6 | 3.1, 3.2 | 10.6, 6.0 |
+| 400 | 1 in 100,000 | wake the task | 48.2 | 18.1 | 30.1 | 3.2 | 6.7 |
+| 400 | 1 in 100,000 | next send | 35.4 | 20.4 | 15.0 | 3.1 | 6.8 |
+| 400 | 1 in 1,000 | wake the task | 49.4, 48.6 | 18.2, 18.0 | 31.1, 30.6 | 3.7, 3.1 | 16.1, 27.8 |
+| 400 | 1 in 1,000 | next send | 37.1, 36.5 | 20.9, 20.6 | 16.2, 15.9 | 3.6, 3.4 | 34.6, 34.6 |
+| 1,600 | none | wake the task | 48.5, 48.5 | 18.6, 18.5 | 29.9, 30.0 | 10.6, 10.5 | 21.0, 23.9 |
+| 1,600 | none | next send | 36.1, 35.9 | 22.9, 22.7 | 13.2, 13.1 | 10.9, 10.6 | 23.6, 22.8 |
+| 1,600 | 1 in 1,000 | wake the task | 49.6 | 18.8 | 30.8 | 12.3 | 29.9 |
+| 1,600 | 1 in 1,000 | next send | 37.3 | 23.0 | 14.3 | 11.8 | 36.2 |
+
+**The cost is a lost last packet.** No later packet shows that the last packet of an object is
+missing. The timer used to find it after about 28 ms; now the next object does, after about 37.
+In quinn alone over loopback, 6 of 6,000 objects took over 20 ms with 1 packet in 1,000 lost
+and 7 do now. With 1 in 100 it was 52 and is now about 100, since the size does not give away
+every loss. There a server connection's tasks ran 13,621 times before and 1,889 now without
+loss.
+
+**A bug in the fast path made an earlier version collapse.** With 1 packet in 100,000 lost it
+cost 167 µs a copy, with a p99 of 231 ms. `has_unsent` says whether a stream has data never
+sent, but it also counted lost data waiting to be sent again. `offload_build` sends only new
+data, so with lost data queued it went on building empty packets until the congestion window
+was full. The relay's BBR window grows to megabytes when it is never filled: in one trace a
+single lost packet brought about 88,000 empty ones.
+
+- **Why it showed there:** a connection's task sends lost data again as soon as it finds the
+  loss. When a pool thread finds it, it builds packets before the task runs.
+- **It was in the fast path from 21 December.** Whether it made tails longer before this change
+  is not clear: with 1 in 1,000 lost at 400, p99.9 was 13, 28, 40 and 93 ms before the fix and
+  8, 10, 16 and 28 ms after.
+- **The fix is one line**, quinn's `f5df1347` of 25 December. The code measured here did not have
+  it at first, and found the bug again.
+
+Two ways of handling acknowledgements as they arrive, without the task, did worse, measured
+before the fix. In the receiving task it took 37.1–37.5 µs, but p99 at 1,600 was 19 ms. In four
+tasks that each take many connections' it took 42.3 and 42.4, with p99 at 15.5 ms at 1,600.
+
+Not covered: loss in bursts or on the way back, frame rates below about 20 a second (where the
+next send comes after the timer and the saving should shrink), and software sealing. The loss
+injection, the loopback test and the runs' settings are `loss-injection.patch`, `loss.sh` and
+`suite` in `artifacts/prepared-relay-2026-12-25/setup`; the runs are `k*` to `w*` beside it.
+The measured relay had the loss injection compiled in and turned off where no loss is given.
+
 ## Reproducing it
 
 From the workspace, with a hosts file naming the card and winterfell01:
