@@ -1,0 +1,2 @@
+echo "client NoPorts: $(ssh winterfell01 "grep '^Udp:' /proc/net/snmp | tail -1 | cut -d' ' -f3,9")"
+ssh winterfell02ilom 'for i in en3f0pf0sf0 p0; do echo "$i $(cat /sys/class/net/$i/statistics/rx_packets) $(cat /sys/class/net/$i/statistics/tx_packets)"; done; for f in tx_packets rx_vport_unicast_packets tx_vport_unicast_packets vport_rx_packets vport_tx_packets; do ethtool -S en3f0pf0sf0 | grep -w $f; done; ethtool -S p0 | grep -w tx_packets_phy'

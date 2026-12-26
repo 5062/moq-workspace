@@ -1,0 +1,5 @@
+#!/bin/bash
+# build-card.sh NAME: build the prepared Quinn into the relay on the card as moq-relay-NAME
+H=USER@winterfell02ilom
+rsync -rlc --delete --out-format=%n --exclude target --exclude .git /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-card/ $H:prep-relay/deps/quinn/ | grep -v '/$' > /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/changed-ack
+ssh $H "set -o pipefail; cd ~/prep-relay/deps/quinn && xargs -r touch -c; export NIX_CONFIG='extra-experimental-features = nix-command flakes'; cd ~/prep-relay && timeout 580 nix develop --command bash -c 'set -o pipefail; cd ~/prep-relay/relays/moq-dev-moq && QUINN_BUILD_DPDK=1 cargo build --config ../../.cargo/patches.toml --release -p moq-relay --features moq-relay/trace --target-dir target/dpdk' 2>&1 | tail -4 && cd ~/prep-relay/relays/moq-dev-moq/target/dpdk/release && cp moq-relay moq-relay-$1 && ls -la moq-relay-$1" < /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/changed-ack

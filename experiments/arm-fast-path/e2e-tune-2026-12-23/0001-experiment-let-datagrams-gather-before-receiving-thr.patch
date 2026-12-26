@@ -1,0 +1,57 @@
+From 7d7f27904df8c70650fdde218c96b61f6e22ff21 Mon Sep 17 00:00:00 2001
+From: 5062 <33339659+5062@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:32:38 +0000
+Subject: [PATCH] experiment: let datagrams gather before receiving (throwaway)
+
+---
+ quinn/src/runtime/dpdk.rs | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/quinn/src/runtime/dpdk.rs b/quinn/src/runtime/dpdk.rs
+index 416906a9..98beecf4 100644
+--- a/quinn/src/runtime/dpdk.rs
++++ b/quinn/src/runtime/dpdk.rs
+@@ -100,20 +100,36 @@ fn check(rc: c_int) -> io::Result<()> {
+ 
+ /// Runs an endpoint's `driver` on a thread of its own until the endpoint is done.
+ pub(crate) fn spawn_receiver(driver: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
+-    struct Unpark(thread::Thread);
++    struct Unpark(thread::Thread, std::sync::atomic::AtomicBool);
+     impl Wake for Unpark {
+         fn wake(self: Arc<Self>) {
++            self.1.store(true, Ordering::Release);
+             self.0.unpark();
+         }
+     }
++    // Experiment: how long to let datagrams gather after the first one wakes the thread.
++    let gather = std::env::var("QUINN_RECEIVE_GATHER_US").map_or(0, |v| v.parse().unwrap());
+     thread::Builder::new()
+         .name("quinn-receive".into())
+         .spawn(move || {
+-            let waker = Arc::new(Unpark(thread::current())).into();
++            let woken = Arc::new(Unpark(thread::current(), true.into()));
++            let waker = woken.clone().into();
+             let mut cx = Context::from_waker(&waker);
+             let mut driver = std::pin::pin!(driver);
+-            while driver.as_mut().poll(&mut cx).is_pending() {
+-                thread::park();
++            loop {
++                woken.1.store(false, Ordering::Release);
++                if driver.as_mut().poll(&mut cx).is_ready() {
++                    return;
++                }
++                if woken.1.load(Ordering::Acquire) {
++                    continue;
++                }
++                while !woken.1.load(Ordering::Acquire) {
++                    thread::park();
++                }
++                if gather > 0 {
++                    thread::sleep(Duration::from_micros(gather));
++                }
+             }
+         })?;
+     Ok(())
+-- 
+2.43.0
+

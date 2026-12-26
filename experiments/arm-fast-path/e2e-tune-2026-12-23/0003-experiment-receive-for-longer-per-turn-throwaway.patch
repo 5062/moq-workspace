@@ -1,0 +1,30 @@
+From aa5d20b18351946a6711ae2542d6ff1056ae9def Mon Sep 17 00:00:00 2001
+From: 5062 <33339659+5062@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:53:17 +0000
+Subject: [PATCH] experiment: receive for longer per turn (throwaway)
+
+---
+ quinn/src/endpoint.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/quinn/src/endpoint.rs b/quinn/src/endpoint.rs
+index 65ba807c..0a05db22 100644
+--- a/quinn/src/endpoint.rs
++++ b/quinn/src/endpoint.rs
+@@ -769,7 +769,12 @@ impl RecvState {
+             },
+             incoming: VecDeque::new(),
+             recv_buf: recv_buf.into(),
+-            recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
++            recv_limiter: WorkLimiter::new(
++                // Experiment: more receiving per turn on the runtime
++                std::env::var("QUINN_RECV_BOUND_US").map_or(RECV_TIME_BOUND, |v| {
++                    std::time::Duration::from_micros(v.parse().unwrap())
++                }),
++            ),
+         }
+     }
+ 
+-- 
+2.43.0
+

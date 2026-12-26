@@ -1,0 +1,154 @@
+diff -ruN /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-new/quinn/src/connection.rs /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-card/quinn/src/connection.rs
+--- /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-new/quinn/src/connection.rs	2026-12-25 23:37:00.038692841 +0000
++++ /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-card/quinn/src/connection.rs	2026-12-25 23:37:03.208712093 +0000
+@@ -1265,6 +1265,11 @@
+             );
+             let (destination, src_ip) = (self.inner.remote_address(), self.inner.local_ip());
+             let socket = &self.socket;
++            static DROP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++            let drop = *DROP.get_or_init(|| {
++                std::env::var("QUINN_DROP_ONE_IN").map_or(0, |v| v.parse().unwrap())
++            });
++            let max = if drop > 0 { 1 } else { max };
+             let (ok, sent) =
+                 udp::quic_trace_send(Some(self.inner.quic_trace_connection_id()), || {
+                     let mut ok = true;
+@@ -1282,6 +1287,20 @@
+                         // shortcut: a transmit the socket refuses, even with WouldBlock, is left to
+                         // loss recovery like a datagram lost on the wire; buffer and retry it if a
+                         // socket that blocks ever carries this path.
++                        if drop > 0 && {
++                            thread_local!(static RANDOM: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9e37_79b9_7f4a_7c15) });
++                            RANDOM.with(|r| {
++                                let mut x = r.get();
++                                x ^= x << 13;
++                                x ^= x >> 7;
++                                x ^= x << 17;
++                                r.set(x);
++                                (x >> 20) % drop == 0
++                            })
++                        } {
++                            rest = &rest[n..];
++                            continue;
++                        }
+                         ok &= socket
+                             .try_send(&udp::Transmit {
+                                 destination,
+diff -ruN /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-new/quinn/src/runtime/dpdk.rs /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-card/quinn/src/runtime/dpdk.rs
+--- /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-new/quinn/src/runtime/dpdk.rs	2026-12-25 19:33:20.338867778 +0000
++++ /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-card/quinn/src/runtime/dpdk.rs	2026-12-25 23:37:03.208712093 +0000
+@@ -967,6 +967,25 @@
+             };
+             to[SLOT_HEAD.end - head.len()..].copy_from_slice(head);
+             write_headers(&mut to[SLOT_WIRE..], header, datagram.len());
++            // Throwaway: lose one packet in this many, by sending it to a port nobody has
++            static DROP: OnceLock<u64> = OnceLock::new();
++            let drop = *DROP.get_or_init(|| {
++                std::env::var("QUINN_DROP_ONE_IN").map_or(0, |v| v.parse().unwrap())
++            });
++            if drop > 0 {
++                thread_local!(static RANDOM: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9e37_79b9_7f4a_7c15) });
++                let x = RANDOM.with(|r| {
++                    let mut x = r.get();
++                    x ^= x << 13;
++                    x ^= x >> 7;
++                    x ^= x << 17;
++                    r.set(x);
++                    x
++                });
++                if (x >> 20) % drop == 0 {
++                    to[SLOT_WIRE + 36..][..2].copy_from_slice(&9u16.to_be_bytes());
++                }
++            }
+             posts[n] = ffi::Prepared {
+                 key: raw_key,
+                 slot: slot as u16,
+diff -ruN /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-new/quinn/src/tests.rs /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-card/quinn/src/tests.rs
+--- /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-new/quinn/src/tests.rs	2026-12-25 23:27:39.016377087 +0000
++++ /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-card/quinn/src/tests.rs	2026-12-25 23:37:03.208712093 +0000
+@@ -1272,3 +1272,85 @@
+     let received = recv.read_to_end(20 * object.len()).await.unwrap();
+     assert!(received == object.repeat(20));
+ }
++
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++#[ignore]
++async fn objects_under_loss() {
++    const SIZE: usize = 16 << 10;
++    let mut config = TransportConfig::default();
++    if std::env::var("CC").as_deref() != Ok("cubic") {
++        config.congestion_controller_factory(Arc::new(proto::congestion::BbrConfig::default()));
++    }
++    let endpoint = endpoint_with_config(config);
++    let mut receivers = Vec::new();
++    let mut sends = Vec::new();
++    for _ in 0..20 {
++        let (client, server) = tokio::join!(
++            endpoint
++                .connect(endpoint.local_addr().unwrap(), "localhost")
++                .unwrap(),
++            async { endpoint.accept().await.unwrap().await }
++        );
++        let (client, server) = (client.unwrap(), server.unwrap());
++        sends.push((server, None::<crate::SendStream>));
++        receivers.push(tokio::spawn(async move {
++            let mut late = Vec::new();
++            while let Ok(mut recv) = client.accept_uni().await {
++                let mut object = vec![0; SIZE];
++                while recv.read_exact(&mut object).await.is_ok() {
++                    let at = u64::from_le_bytes(object[..8].try_into().unwrap());
++                    late.push(epoch().elapsed().as_micros() as u64 - at);
++                }
++            }
++            late
++        }));
++    }
++    for i in 0..300 {
++        for (server, send) in &mut sends {
++            if i % 30 == 0 {
++                if let Some(mut send) = send.take() {
++                    send.finish().unwrap();
++                }
++                *send = Some(server.open_uni().await.unwrap());
++            }
++        }
++        tokio::task::block_in_place(|| {
++            for (_, send) in &mut sends {
++                let mut object = vec![1; SIZE];
++                object[..8].copy_from_slice(&(epoch().elapsed().as_micros() as u64).to_le_bytes());
++                let written = send
++                    .as_mut()
++                    .unwrap()
++                    .write_chunks_now(&mut [object.into()]);
++                assert_eq!(written.unwrap().bytes, SIZE);
++            }
++            if i % 30 == 29 {
++                let w: Vec<u64> = sends.iter().map(|(s, _)| s.stats().path.cwnd / 1000).collect();
++                println!("CWND {i} {w:?}");
++            }
++        });
++        tokio::time::sleep(Duration::from_millis(33)).await;
++    }
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    let lost: u64 = sends.iter().map(|(s, _)| s.stats().path.lost_packets).sum();
++    for (server, _) in &sends {
++        server.close(0u32.into(), b"");
++    }
++    let mut late = Vec::new();
++    for r in receivers {
++        late.extend(r.await.unwrap());
++    }
++    late.sort();
++    let at = |p: f64| late[((late.len() - 1) as f64 * p) as usize] as f64 / 1000.0;
++    println!(
++        "RESULT n {} lost {lost} p50 {} p90 {} p98 {} p99 {} p99.9 {} max {}",
++        late.len(),
++        at(0.5),
++        at(0.9),
++        at(0.98),
++        at(0.99),
++        at(0.999),
++        at(1.0)
++    );
++}

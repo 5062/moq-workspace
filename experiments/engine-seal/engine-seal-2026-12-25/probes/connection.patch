@@ -1,0 +1,64 @@
+# against quinn 781c1d77
+--- a/quinn/src/connection.rs
++++ b/quinn/src/connection.rs
+@@ -260,13 +260,17 @@
+     type Output = Result<(), io::Error>;
+ 
+     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
++        let t0 = Instant::now();
++        crate::runtime::dpdk::T[11].fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
+         let conn = &mut *self.conn.state.lock("poll");
++        crate::runtime::dpdk::t(12, t0);
+         let _guard = self.span.enter();
+ 
+         if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
+             conn.terminate(e, &self.conn.shared);
+             return Poll::Ready(Ok(()));
+         }
++        let t0 = crate::runtime::dpdk::t(13, t0);
+         let mut keep_going = conn.drive_transmit(cx).inspect_err(|_| {
+             // Transmit failed, so close the connection and clean state before returning the error.
+             if !conn.inner.is_closed() {
+@@ -276,9 +280,11 @@
+ 
+         // If a timer expires, there might be more to transmit. When we transmit something, we
+         // might need to reset a timer. Hence, we must loop until neither happens.
++        let t0 = crate::runtime::dpdk::t(14, t0);
+         keep_going |= conn.drive_timer(cx);
+         conn.forward_endpoint_events();
+         conn.forward_app_events(&self.conn.shared);
++        crate::runtime::dpdk::t(15, t0);
+ 
+         if !conn.inner.is_drained() {
+             if keep_going {
+@@ -1171,7 +1177,9 @@
+             if self.send_on_engine(now, id, buf) {
+                 return;
+             }
++            let t0 = Instant::now();
+             let datagrams = self.inner.offload_build(now, id, buf);
++            crate::runtime::dpdk::t(8, t0);
+             let trace = self.inner.take_quic_trace_pending();
+             let (max, ecn) = (
+                 self.socket
+@@ -1240,7 +1248,9 @@
+         if self.engine_key(updates).is_none_or(|key| key.refused()) {
+             return false;
+         }
++        let t0 = Instant::now();
+         let packets = self.inner.offload_build_unsealed(now, id, buf);
++        crate::runtime::dpdk::t(8, t0);
+         let trace = self.inner.take_quic_trace_pending();
+         let ecn = self.inner.offload_ecn().map(udp_ecn);
+         let destination = self.inner.remote_address();
+@@ -1299,7 +1309,10 @@
+                     self.inner.local_address_changed();
+                 }
+                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
++                    let t0 = Instant::now();
+                     self.inner.handle_event(event);
++                    crate::runtime::dpdk::t(9, t0);
++                    crate::runtime::dpdk::T[10].fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
+                 }
+                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
+                     self.close(error_code, reason, shared);

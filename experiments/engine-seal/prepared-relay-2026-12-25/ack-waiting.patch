@@ -1,0 +1,727 @@
+diff -ruN -x target -x .git quinn-prep/quinn/src/connection.rs quinn-ack/quinn/src/connection.rs
+--- quinn-prep/quinn/src/connection.rs	2026-12-25 19:34:36.413227187 +0000
++++ quinn-ack/quinn/src/connection.rs	2026-12-25 22:42:43.085272582 +0000
+@@ -41,6 +41,10 @@
+ }
+ 
+ impl Connecting {
++    pub(crate) fn downgrade(&self) -> std::sync::Weak<ConnectionInner> {
++        Arc::downgrade(&self.conn.as_ref().unwrap().0)
++    }
++
+     pub(crate) fn new(
+         handle: ConnectionHandle,
+         conn: proto::Connection,
+@@ -263,6 +267,8 @@
+         let conn = &mut *self.conn.state.lock("poll");
+         let _guard = self.span.enter();
+ 
++        COUNTS[0].fetch_add(1, Ordering::Relaxed);
++        self.conn.take_later(conn, false);
+         if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
+             conn.terminate(e, &self.conn.shared);
+             return Poll::Ready(Ok(()));
+@@ -276,7 +282,12 @@
+ 
+         // If a timer expires, there might be more to transmit. When we transmit something, we
+         // might need to reset a timer. Hence, we must loop until neither happens.
++        // Only a connection that keeps sending takes in what waits
++        conn.quiet = std::mem::take(&mut conn.sent) && conn.inner.is_settled(conn.runtime.now());
+         keep_going |= conn.drive_timer(cx);
++        if conn.quiet && acks().wait() {
++            self.conn.later.lock().unwrap().0 = conn.connected;
++        }
+         conn.forward_endpoint_events();
+         conn.forward_app_events(&self.conn.shared);
+ 
+@@ -934,6 +945,8 @@
+                 connected: false,
+                 timer: None,
+                 timer_deadline: None,
++                sent: false,
++                quiet: false,
+                 conn_events,
+                 endpoint_events,
+                 blocked_writers: FxHashMap::default(),
+@@ -949,6 +962,7 @@
+                 engine_key: None,
+             }),
+             shared: Shared::default(),
++            later: Default::default(),
+             quic_trace_connection_id,
+         }));
+         {
+@@ -1021,11 +1035,107 @@
+ pub(crate) struct ConnectionInner {
+     pub(crate) state: Mutex<State>,
+     pub(crate) shared: Shared,
++    /// Whether the next `send_now` takes in small datagrams, and those waiting for it
++    pub(crate) later: std::sync::Mutex<(bool, Vec<proto::ConnectionEvent>)>,
+     /// Transport trace identity, which `quinn-proto` allocates with the connection and never
+     /// reuses in the process, unlike `stable_id`, an address the allocator can reuse
+     quic_trace_connection_id: u64,
+ }
+ 
++#[derive(Clone, Copy, PartialEq)]
++pub(crate) enum Acks {
++    Driver,
++    Inline,
++    /// Before the next send
++    Later,
++    /// After it
++    After,
++    /// In tasks that each take many connections' at a time
++    Batch,
++}
++
++pub(crate) fn acks() -> Acks {
++    static MODE: std::sync::OnceLock<Acks> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("QUINN_ACKS").as_deref() {
++        Ok("inline") => Acks::Inline,
++        Ok("later") => Acks::Later,
++        Ok("after") => Acks::After,
++        Ok("batch") => Acks::Batch,
++        _ => Acks::Driver,
++    })
++}
++
++impl Acks {
++    fn wait(self) -> bool {
++        matches!(self, Self::Later | Self::After)
++    }
++}
++
++/// Driver polls, wakes from `send_now`, small datagrams handled without the driver, and wakes
++/// after those
++pub(crate) static COUNTS: [std::sync::atomic::AtomicU64; 4] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
++
++impl ConnectionInner {
++    /// Takes in a small datagram without waking the driver, or gives it back
++    pub(crate) fn take_small(
++        &self,
++        event: proto::ConnectionEvent,
++    ) -> Option<proto::ConnectionEvent> {
++        match acks() {
++            Acks::Driver => Some(event),
++            mode @ (Acks::Inline | Acks::Batch) => {
++                let mut state = match self.state.try_lock() {
++                    Some(state) => state,
++                    None if mode == Acks::Batch => self.state.lock("take_small"),
++                    None => return Some(event),
++                };
++                if !state.connected || state.error.is_some() || state.inner.side().is_client() {
++                    return Some(event);
++                }
++                COUNTS[2].fetch_add(1, Ordering::Relaxed);
++                state.inner.handle_event(event);
++                state.forward_endpoint_events();
++                state.forward_app_events(&self.shared);
++                if !state.settle() {
++                    COUNTS[3].fetch_add(1, Ordering::Relaxed);
++                }
++                None
++            }
++            Acks::Later | Acks::After => {
++                let mut later = self.later.lock().unwrap();
++                if !later.0 {
++                    return Some(event);
++                }
++                COUNTS[2].fetch_add(1, Ordering::Relaxed);
++                later.1.push(event);
++                None
++            }
++        }
++    }
++
++    /// Has `state`, this connection's, handle the datagrams that waited, and later ones wait
++    /// only if `more`
++    pub(crate) fn take_later(&self, state: &mut State, more: bool) {
++        if !acks().wait() {
++            return;
++        }
++        let waiting = {
++            let mut later = self.later.lock().unwrap();
++            later.0 = more && state.connected;
++            std::mem::take(&mut later.1)
++        };
++        if waiting.is_empty() {
++            return;
++        }
++        for event in waiting {
++            state.inner.handle_event(event);
++        }
++        state.forward_endpoint_events();
++        state.forward_app_events(&self.shared);
++    }
++}
++
+ #[derive(Debug, Default)]
+ pub(crate) struct Shared {
+     /// Notified when new streams may be locally initiated due to an increase in stream ID flow
+@@ -1046,9 +1156,13 @@
+     handle: ConnectionHandle,
+     on_handshake_data: Option<oneshot::Sender<()>>,
+     on_connected: Option<oneshot::Sender<bool>>,
+-    connected: bool,
++    pub(crate) connected: bool,
+     timer: Option<Pin<Box<dyn AsyncTimer>>>,
+     timer_deadline: Option<Instant>,
++    /// `send_now` ran since the driver did
++    sent: bool,
++    /// Acknowledgements may wait for the next send, and the timer for them
++    pub(crate) quiet: bool,
+     conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+     endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
+@@ -1185,6 +1299,11 @@
+             );
+             let (destination, src_ip) = (self.inner.remote_address(), self.inner.local_ip());
+             let socket = &self.socket;
++            static DROP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++            let drop = *DROP.get_or_init(|| {
++                std::env::var("QUINN_DROP_ONE_IN").map_or(0, |v| v.parse().unwrap())
++            });
++            let max = if drop > 0 { 1 } else { max };
+             let (ok, sent) =
+                 udp::quic_trace_send(Some(self.inner.quic_trace_connection_id()), || {
+                     let mut ok = true;
+@@ -1202,6 +1321,20 @@
+                         // shortcut: a transmit the socket refuses, even with WouldBlock, is left to
+                         // loss recovery like a datagram lost on the wire; buffer and retry it if a
+                         // socket that blocks ever carries this path.
++                        if drop > 0 && {
++                            thread_local!(static RANDOM: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9e37_79b9_7f4a_7c15) });
++                            RANDOM.with(|r| {
++                                let mut x = r.get();
++                                x ^= x << 13;
++                                x ^= x >> 7;
++                                x ^= x << 17;
++                                r.set(x);
++                                (x >> 20) % drop == 0
++                            })
++                        } {
++                            rest = &rest[n..];
++                            continue;
++                        }
+                         ok &= socket
+                             .try_send(&udp::Transmit {
+                                 destination,
+@@ -1219,6 +1352,13 @@
+         });
+         // The driver arms the loss-detection timer and sends what the congestion window left;
+         // waking it per call would cost the thread switch this path exists to avoid
++        self.sent = true;
++        if acks() != Acks::Driver {
++            if !self.settle() {
++                COUNTS[1].fetch_add(1, Ordering::Relaxed);
++            }
++            return;
++        }
+         let deadline = self.timer_deadline;
+         if self.inner.has_unsent(id)
+             || self
+@@ -1414,6 +1554,7 @@
+             return true;
+         }
+ 
++        let deadline = deadline + self.slack();
+         match &mut self.timer {
+             // Avoid resetting the timer when the deadline is unchanged.
+             Some(delay) if self.timer_deadline != Some(deadline) => {
+@@ -1442,6 +1583,46 @@
+     }
+ 
+     /// Wake up a blocked `Driver` task to process I/O
++    /// Wakes the driver if it has something to do by now, and otherwise puts off its timer.
++    /// Returns whether it let the driver sleep.
++    pub(crate) fn settle(&mut self) -> bool {
++        self.quiet = self.inner.is_settled(self.runtime.now());
++        let sleeps =
++            !self.inner.is_closed() && !self.inner.wants_transmit() && self.put_off_timer();
++        if !sleeps {
++            self.wake();
++        }
++        sleeps
++    }
++
++    /// Moves the driver's timer towards when the connection next needs it, if that is later.
++    /// Returns false if it is earlier.
++    /// How much later than due the driver's timer runs
++    fn slack(&self) -> Duration {
++        Duration::from_millis(if self.quiet && acks().wait() { 25 } else { 0 })
++    }
++
++    fn put_off_timer(&mut self) -> bool {
++        let Some(due) = self.inner.poll_timeout() else {
++            return true;
++        };
++        let slack = self.slack();
++        let (Some(armed), Some(timer)) = (self.timer_deadline, &mut self.timer) else {
++            return false;
++        };
++        // Acknowledgements that wait for the next send may need until then
++        if due + slack < armed {
++            return false;
++        }
++        // Moving a timer later is cheap and earlier is not, so stay below the next send's
++        let to = due.min(self.runtime.now() + Duration::from_millis(50)) + slack;
++        if to > armed {
++            timer.as_mut().reset(to);
++            self.timer_deadline = Some(to);
++        }
++        true
++    }
++
+     pub(crate) fn wake(&mut self) {
+         if let Some(x) = self.driver.take() {
+             x.wake();
+diff -ruN -x target -x .git quinn-prep/quinn/src/endpoint.rs quinn-ack/quinn/src/endpoint.rs
+--- quinn-prep/quinn/src/endpoint.rs	2026-12-25 03:10:14.122164174 +0000
++++ quinn-ack/quinn/src/endpoint.rs	2026-12-25 22:36:34.868901023 +0000
+@@ -15,6 +15,7 @@
+     task::{Context, Poll, Waker},
+ };
+ 
++use crate::connection::{Acks, acks};
+ #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring")))]
+ use crate::runtime::default_runtime;
+ use crate::{
+@@ -521,6 +522,9 @@
+         let poll_res =
+             self.recv_state
+                 .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
++        if acks() == Acks::Batch {
++            hand_over(&mut self.recv_state.small, &*self.runtime);
++        }
+         self.recv_state.recv_limiter.finish_cycle(get_time);
+         let poll_res = poll_res?;
+         if poll_res.received_connection_packet {
+@@ -608,13 +612,61 @@
+ #[derive(Debug)]
+ struct ConnectionSet {
+     /// Senders for communicating with the endpoint's connections
+-    senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
++    senders: FxHashMap<ConnectionHandle, Peer>,
+     /// Stored to give out clones to new ConnectionInners
+     sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+     /// Set if the endpoint has been manually closed
+     close: Option<(VarInt, Bytes)>,
+ }
+ 
++/// Small datagrams for one task, with where to send those it cannot take
++type Small = Vec<(Peer, proto::ConnectionEvent)>;
++
++fn hand_over(small: &mut [Small], runtime: &dyn Runtime) {
++    static TASKS: std::sync::OnceLock<Vec<mpsc::UnboundedSender<Small>>> =
++        std::sync::OnceLock::new();
++    let tasks = TASKS.get_or_init(|| {
++        (0..small.len())
++            .map(|_| {
++                let (send, mut recv) = mpsc::unbounded_channel::<Small>();
++                runtime.spawn(Box::pin(async move {
++                    while let Some(small) = recv.recv().await {
++                        for (peer, event) in small {
++                            let event = match peer.conn.upgrade() {
++                                Some(conn) => conn.take_small(event),
++                                None => Some(event),
++                            };
++                            if let Some(event) = event {
++                                let _ = peer.send(ConnectionEvent::Proto(event));
++                            }
++                        }
++                        tokio::task::yield_now().await;
++                    }
++                }));
++                send
++            })
++            .collect()
++    });
++    for (small, task) in small.iter_mut().zip(tasks) {
++        if !small.is_empty() {
++            let _ = task.send(std::mem::take(small));
++        }
++    }
++}
++
++#[derive(Debug, Clone)]
++struct Peer {
++    send: mpsc::UnboundedSender<ConnectionEvent>,
++    conn: std::sync::Weak<crate::connection::ConnectionInner>,
++}
++
++impl std::ops::Deref for Peer {
++    type Target = mpsc::UnboundedSender<ConnectionEvent>;
++    fn deref(&self) -> &Self::Target {
++        &self.send
++    }
++}
++
+ impl ConnectionSet {
+     fn insert(
+         &mut self,
+@@ -631,8 +683,10 @@
+             })
+             .unwrap();
+         }
+-        self.senders.insert(handle, send);
+-        Connecting::new(handle, conn, self.sender.clone(), recv, socket, runtime)
++        let connecting = Connecting::new(handle, conn, self.sender.clone(), recv, socket, runtime);
++        let conn = connecting.downgrade();
++        self.senders.insert(handle, Peer { send, conn });
++        connecting
+     }
+ 
+     fn is_empty(&self) -> bool {
+@@ -759,6 +813,7 @@
+     connections: ConnectionSet,
+     recv_buf: Box<[u8]>,
+     recv_limiter: WorkLimiter,
++    small: Vec<Small>,
+ }
+ 
+ impl RecvState {
+@@ -783,6 +838,9 @@
+             incoming: VecDeque::new(),
+             recv_buf: recv_buf.into(),
+             recv_limiter: WorkLimiter::new(recv_turn),
++            small: (0..std::env::var("QUINN_ACK_TASKS").map_or(4, |n| n.parse().unwrap()))
++                .map(|_| Vec::new())
++                .collect(),
+         }
+     }
+ 
+@@ -818,6 +876,8 @@
+                         while !data.is_empty() {
+                             let buf = data.split_to(meta.stride.min(data.len()));
+                             let mut response_buffer = Vec::new();
++                            // Little but an acknowledgement fits
++                            let small = buf.len() <= 100;
+                             match endpoint.handle_at(
+                                 now,
+                                 meta.addr,
+@@ -840,12 +900,20 @@
+                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
+                                     received_connection_packet = true;
+                                     event.quic_trace_record_enqueued();
+-                                    let _ = self
+-                                        .connections
+-                                        .senders
+-                                        .get_mut(&handle)
+-                                        .unwrap()
+-                                        .send(ConnectionEvent::Proto(event));
++                                    let peer = self.connections.senders.get_mut(&handle).unwrap();
++                                    if small && acks() == Acks::Batch {
++                                        let task = handle.0 % self.small.len();
++                                        self.small[task].push((peer.clone(), event));
++                                        continue;
++                                    }
++                                    let conn = small.then(|| peer.conn.upgrade()).flatten();
++                                    let event = match conn {
++                                        Some(conn) => conn.take_small(event),
++                                        None => Some(event),
++                                    };
++                                    if let Some(event) = event {
++                                        let _ = peer.send(ConnectionEvent::Proto(event));
++                                    }
+                                 }
+                                 Some(DatagramEvent::Response(transmit)) => {
+                                     respond(transmit, &response_buffer, socket);
+diff -ruN -x target -x .git quinn-prep/quinn/src/mutex.rs quinn-ack/quinn/src/mutex.rs
+--- quinn-prep/quinn/src/mutex.rs	2026-10-09 22:05:37.227582512 +0000
++++ quinn-ack/quinn/src/mutex.rs	2026-12-25 21:52:52.479251758 +0000
+@@ -130,6 +130,12 @@
+             }
+         }
+ 
++        pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
++            Some(MutexGuard {
++                guard: self.inner.try_lock().ok()?,
++            })
++        }
++
+         /// Acquires the lock for a certain purpose
+         ///
+         /// The purpose will be recorded in the list of last lock owners
+diff -ruN -x target -x .git quinn-prep/quinn/src/runtime/dpdk.rs quinn-ack/quinn/src/runtime/dpdk.rs
+--- quinn-prep/quinn/src/runtime/dpdk.rs	2026-12-25 19:18:07.290376804 +0000
++++ quinn-ack/quinn/src/runtime/dpdk.rs	2026-12-25 22:12:20.605393100 +0000
+@@ -967,6 +967,25 @@
+             };
+             to[SLOT_HEAD.end - head.len()..].copy_from_slice(head);
+             write_headers(&mut to[SLOT_WIRE..], header, datagram.len());
++            // Throwaway: lose one packet in this many, by sending it to a port nobody has
++            static DROP: OnceLock<u64> = OnceLock::new();
++            let drop = *DROP.get_or_init(|| {
++                std::env::var("QUINN_DROP_ONE_IN").map_or(0, |v| v.parse().unwrap())
++            });
++            if drop > 0 {
++                thread_local!(static RANDOM: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9e37_79b9_7f4a_7c15) });
++                let x = RANDOM.with(|r| {
++                    let mut x = r.get();
++                    x ^= x << 13;
++                    x ^= x >> 7;
++                    x ^= x << 17;
++                    r.set(x);
++                    x
++                });
++                if (x >> 20) % drop == 0 {
++                    to[SLOT_WIRE + 36..][..2].copy_from_slice(&9u16.to_be_bytes());
++                }
++            }
+             posts[n] = ffi::Prepared {
+                 key: raw_key,
+                 slot: slot as u16,
+@@ -1111,6 +1130,12 @@
+         let Some(engine) = &self.engine else { return };
+         let sealed = engine.sealed.load(Ordering::Relaxed);
+         if sealed != std::mem::replace(last, sealed) {
++            let [polls, sends, small, after] = crate::connection::COUNTS
++                .each_ref()
++                .map(|c| c.swap(0, Ordering::Relaxed));
++            tracing::info!(
++                "ACKS a second: driver polls {polls}, woken by sends {sends}, small taken {small}, woken after {after}"
++            );
+             tracing::info!(
+                 sealed,
+                 swept = engine.swept.load(Ordering::Relaxed),
+diff -ruN -x target -x .git quinn-prep/quinn/src/send_stream.rs quinn-ack/quinn/src/send_stream.rs
+--- quinn-prep/quinn/src/send_stream.rs	2026-12-25 19:08:47.418936286 +0000
++++ quinn-ack/quinn/src/send_stream.rs	2026-12-25 22:42:43.085272582 +0000
+@@ -153,6 +153,10 @@
+         if let Some(ref x) = conn.error {
+             return Err(WriteError::ConnectionLost(x.clone()));
+         }
++        let after = crate::connection::acks() == crate::connection::Acks::After;
++        if !after {
++            self.conn.take_later(&mut conn, false);
++        }
+         let last = bufs.last().filter(|_| conn.takes_payload());
+         let mut payload = last.cloned().unwrap_or_default();
+         let written = match conn.inner.send_stream(self.stream).write_chunks(bufs) {
+@@ -168,6 +172,13 @@
+                 .saturating_sub(bufs.last().map_or(0, Bytes::len)),
+         );
+         conn.send_now(self.stream, payload);
++        if after {
++            self.conn.take_later(&mut conn, false);
++            conn.settle();
++        }
++        if conn.quiet && conn.connected {
++            self.conn.later.lock().unwrap().0 = true;
++        }
+         Ok(written)
+     }
+ 
+diff -ruN -x target -x .git quinn-prep/quinn/src/tests.rs quinn-ack/quinn/src/tests.rs
+--- quinn-prep/quinn/src/tests.rs	2026-12-25 03:10:14.127164208 +0000
++++ quinn-ack/quinn/src/tests.rs	2026-12-25 22:59:13.676634405 +0000
+@@ -1233,3 +1233,89 @@
+     // Datagrams the call built but did not send would be found lost and resent
+     assert_eq!(server.stats().path.lost_packets, 0);
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++#[ignore]
++async fn objects_under_loss() {
++    const SIZE: usize = 16 << 10;
++    let mut config = TransportConfig::default();
++    if std::env::var("CC").as_deref() != Ok("cubic") {
++        config.congestion_controller_factory(Arc::new(proto::congestion::BbrConfig::default()));
++    }
++    let endpoint = endpoint_with_config(config);
++    let mut receivers = Vec::new();
++    let mut sends = Vec::new();
++    for _ in 0..20 {
++        let (client, server) = tokio::join!(
++            endpoint
++                .connect(endpoint.local_addr().unwrap(), "localhost")
++                .unwrap(),
++            async { endpoint.accept().await.unwrap().await }
++        );
++        let (client, server) = (client.unwrap(), server.unwrap());
++        sends.push((server, None::<crate::SendStream>));
++        receivers.push(tokio::spawn(async move {
++            let mut late = Vec::new();
++            while let Ok(mut recv) = client.accept_uni().await {
++                let mut object = vec![0; SIZE];
++                while recv.read_exact(&mut object).await.is_ok() {
++                    let at = u64::from_le_bytes(object[..8].try_into().unwrap());
++                    late.push(epoch().elapsed().as_micros() as u64 - at);
++                }
++            }
++            late
++        }));
++    }
++    for i in 0..300 {
++        for (server, send) in &mut sends {
++            if i % 30 == 0 {
++                if let Some(mut send) = send.take() {
++                    send.finish().unwrap();
++                }
++                *send = Some(server.open_uni().await.unwrap());
++            }
++        }
++        tokio::task::block_in_place(|| {
++            for (_, send) in &mut sends {
++                let mut object = vec![1; SIZE];
++                object[..8].copy_from_slice(&(epoch().elapsed().as_micros() as u64).to_le_bytes());
++                let written = send
++                    .as_mut()
++                    .unwrap()
++                    .write_chunks_now(&mut [object.into()]);
++                assert_eq!(written.unwrap().bytes, SIZE);
++            }
++            if i % 30 == 29 {
++                let w: Vec<u64> = sends.iter().map(|(s, _)| s.stats().path.cwnd / 1000).collect();
++                println!("CWND {i} {w:?}");
++            }
++        });
++        tokio::time::sleep(Duration::from_millis(33)).await;
++    }
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    let lost: u64 = sends.iter().map(|(s, _)| s.stats().path.lost_packets).sum();
++    for (server, _) in &sends {
++        server.close(0u32.into(), b"");
++    }
++    let mut late = Vec::new();
++    for r in receivers {
++        late.extend(r.await.unwrap());
++    }
++    late.sort();
++    let at = |p: f64| late[((late.len() - 1) as f64 * p) as usize] as f64 / 1000.0;
++    println!(
++        "RESULT n {} lost {lost} p50 {} p90 {} p98 {} p99 {} p99.9 {} max {}",
++        late.len(),
++        at(0.5),
++        at(0.9),
++        at(0.98),
++        at(0.99),
++        at(0.999),
++        at(1.0)
++    );
++}
++
++fn epoch() -> std::time::Instant {
++    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    *EPOCH.get_or_init(std::time::Instant::now)
++}
+diff -ruN -x target -x .git quinn-prep/quinn-proto/src/connection/mod.rs quinn-ack/quinn-proto/src/connection/mod.rs
+--- quinn-prep/quinn-proto/src/connection/mod.rs	2026-12-25 19:06:31.888103354 +0000
++++ quinn-ack/quinn-proto/src/connection/mod.rs	2026-12-25 22:42:43.084272576 +0000
+@@ -225,6 +225,7 @@
+     /// Responses to PATH_CHALLENGE frames
+     path_responses: PathResponses,
+     close: bool,
++    last_loss: Option<Instant>,
+ 
+     //
+     // ACK frequency
+@@ -369,6 +370,7 @@
+ 
+             path_responses: PathResponses::default(),
+             close: false,
++            last_loss: None,
+ 
+             ack_frequency: AckFrequencyState::new(get_max_ack_delay(
+                 &TransportParameters::default(),
+@@ -2321,6 +2323,7 @@
+             let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
+             self.stats.path.lost_packets += lost_packets.len() as u64;
+             self.stats.path.lost_bytes += size_of_lost_packets;
++            self.last_loss = Some(now);
+             trace!(
+                 "packets lost: {:?}, bytes lost: {}",
+                 lost_packets, size_of_lost_packets
+@@ -4394,6 +4397,28 @@
+         self.path.current_mtu()
+     }
+ 
++    /// Whether anything waits to be sent, though congestion control may hold it back
++    pub fn wants_transmit(&self) -> bool {
++        self.close
++            || SpaceId::iter().any(|space| {
++                !self
++                    .space_can_send(space, self.path.current_mtu().into())
++                    .is_empty()
++            })
++    }
++
++    /// Whether all that was sent waits only for its acknowledgement, with nothing more to send
++    /// and no sign of loss
++    pub fn is_settled(&self, now: Instant) -> bool {
++        !self.wants_transmit()
++            && self
++                .last_loss
++                .is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(10))
++            && !self.state.is_closed()
++            && self.timers.get(Timer::Pacing).is_none()
++            && self.spaces.iter().all(|space| space.loss_time.is_none())
++    }
++
+     /// Whether we have 1-RTT data to send
+     ///
+     /// See also `self.space(SpaceId::Data).can_send()`
+diff -ruN -x target -x .git quinn-prep/quinn-proto/src/connection/streams/state.rs quinn-ack/quinn-proto/src/connection/streams/state.rs
+--- quinn-prep/quinn-proto/src/connection/streams/state.rs	2026-12-25 23:01:59.511698487 +0000
++++ quinn-ack/quinn-proto/src/connection/streams/state.rs	2026-12-25 23:01:59.508698468 +0000
+@@ -1857,59 +1857,6 @@
+         assert_eq!(server.pending.len(), 0);
+     }
+ 
+-    /// Data waiting to be sent again is `write_stream_frames`' to send: a caller that builds
+-    /// packets while `has_unsent` would fill the congestion window with empty ones.
+-    #[test]
+-    fn offload_leaves_retransmissions() {
+-        let mut server = make(Side::Server);
+-        server.set_params(&TransportParameters {
+-            initial_max_streams_uni: 1u32.into(),
+-            initial_max_data: 1000u32.into(),
+-            initial_max_stream_data_uni: 1000u32.into(),
+-            ..TransportParameters::default()
+-        });
+-        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+-        let id = Streams {
+-            state: &mut server,
+-            conn_state: &state,
+-        }
+-        .open(Dir::Uni)
+-        .unwrap();
+-        let mut write = |server: &mut StreamsState, data: &[u8]| {
+-            let mut stream = SendStream {
+-                id,
+-                state: server,
+-                pending: &mut pending,
+-                conn_state: &state,
+-            };
+-            assert_eq!(stream.write(data).unwrap(), data.len());
+-        };
+-        let mut buf = Vec::new();
+-
+-        write(&mut server, b"lost");
+-        let (lost, _) = server
+-            .write_offload_frame(id, &mut buf, 1000, &(0..0))
+-            .unwrap();
+-        server.retransmit(lost);
+-        assert!(!server.has_unsent(id));
+-
+-        write(&mut server, b"new");
+-        let (new, _) = server
+-            .write_offload_frame(id, &mut buf, 1000, &(0..0))
+-            .unwrap();
+-        assert_eq!(new.offsets, 4..7);
+-        assert!(!server.has_unsent(id));
+-        assert!(
+-            server
+-                .write_offload_frame(id, &mut buf, 1000, &(0..0))
+-                .is_none()
+-        );
+-
+-        let resent = server.write_stream_frames(&mut buf, 1000, true);
+-        assert_eq!(resent.len(), 1);
+-        assert_eq!(resent[0].offsets, 0..4);
+-    }
+-
+     #[test]
+     fn requeue_stream_priority() {
+         let mut server = make(Side::Server);

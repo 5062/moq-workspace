@@ -1,0 +1,5 @@
+== bf3-fast8-2-s1600-notrace median ack lag 1.39 ms, 17 of 445 objects over 5 ms
+  worst position in 30: 9 median lag 4.8; bad by position {7: 1, 9: 7, 10: 3, 14: 1, 16: 1, 18: 1, 26: 1, 28: 1, 29: 1}
+  monitor sample: 15 in capture, phases [0.94 0.94 0.94 0.94 0.94 0.94 0.94 0.94 0.94 0.94 0.94 0.94 0.94 0.94] lag of its object and the next two [1.3 1.  1.2]
+  client report: 12 in capture, phases [0.25 0.45 0.45 0.65 0.85 0.05 0.25 0.45 0.65 0.85 0.05 0.25] lag of its object and the next two [1.7 1.  1.4]
+  bad objects at [3619802.77, 3619803.7, 3619804.77, 3619804.8, 3619805.33, 3619805.43, 3619805.77, 3619806.77, 3619808.77, 3619808.8, 3619810.07, 3619813.0, 3619814.4, 3619814.77, 3619815.93, 3619816.77, 3619816.8]

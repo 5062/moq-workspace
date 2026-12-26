@@ -1,0 +1,72 @@
+From f3dc3d029e72c9fa45a239cd6a7186e4d44b5867 Mon Sep 17 00:00:00 2001
+From: 5062 <33339659+5062@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:16:18 +0000
+Subject: [PATCH 2/2] probe: do not wake the driver for a timer (throwaway)
+
+---
+ quinn-proto/src/probe.rs |  7 ++++---
+ quinn/src/connection.rs  | 15 +++++++++------
+ 2 files changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/quinn-proto/src/probe.rs b/quinn-proto/src/probe.rs
+index 90212df3..79d7a295 100644
+--- a/quinn-proto/src/probe.rs
++++ b/quinn-proto/src/probe.rs
+@@ -5,13 +5,14 @@ use std::time::Instant;
+ pub const NAMES: [&str; 9] = ["lock", "stream_write", "reserve", "frame_copy", "track", "seal", "send", "tail", "total"];
+ pub const COPIES: u32 = 10_000;
+ #[derive(Default)]
+-pub struct Probe { pub ns: [u64; 9], pub packets: u64, pub copies: u32, pub wakes: u32, pub contended: u32, pub waits: Vec<u32>, pub totals: Vec<u32> }
++pub struct Probe { pub ns: [u64; 9], pub packets: u64, pub copies: u32, pub wakes: u32, pub timers: u32, pub contended: u32, pub waits: Vec<u32>, pub totals: Vec<u32> }
+ thread_local!(static P: RefCell<Probe> = RefCell::new(Probe::default()));
+ pub fn now() -> Instant { Instant::now() }
+ pub fn add(i: usize, from: Instant) -> Instant { let t = Instant::now(); P.with_borrow_mut(|p| p.ns[i] = p.ns[i].wrapping_add((t - from).as_nanos() as u64)); t }
+ pub fn seal(from: Instant) { let d = from.elapsed().as_nanos() as u64; P.with_borrow_mut(|p| { p.ns[5] += d; p.ns[4] = p.ns[4].wrapping_sub(d); }) }
+ pub fn packets(n: usize) { P.with_borrow_mut(|p| p.packets += n as u64) }
+ pub fn wake() { P.with_borrow_mut(|p| p.wakes += 1) }
++pub fn timer() { P.with_borrow_mut(|p| p.timers += 1) }
+ pub fn copy(wait: u64, contended: bool, start: Instant) {
+     let total = start.elapsed().as_nanos() as u64;
+     P.with_borrow_mut(|p| {
+@@ -21,8 +22,8 @@ pub fn copy(wait: u64, contended: bool, start: Instant) {
+             let q = |v: &Vec<u32>, q: f64| v[((v.len() - 1) as f64 * q) as usize] as f64 / 1e3;
+             let c = p.copies as f64;
+             let parts: Vec<String> = NAMES.iter().zip(p.ns).map(|(n, v)| format!("{n}={:.2}", v as i64 as f64 / c / 1e3)).collect();
+-            eprintln!("PROBE {} packets={:.2} wakes={:.3} contended={:.4} us: {} | wait p50={:.2} p99={:.2} p99.9={:.2} max={:.1} | total p50={:.2} p99={:.2} max={:.1}",
+-                std::thread::current().name().unwrap_or("?"), p.packets as f64 / c, p.wakes as f64 / c, p.contended as f64 / c, parts.join(" "),
++            eprintln!("PROBE {} packets={:.2} wakes={:.3} timers={:.3} contended={:.4} us: {} | wait p50={:.2} p99={:.2} p99.9={:.2} max={:.1} | total p50={:.2} p99={:.2} max={:.1}",
++                std::thread::current().name().unwrap_or("?"), p.packets as f64 / c, p.wakes as f64 / c, p.timers as f64 / c, p.contended as f64 / c, parts.join(" "),
+                 q(&p.waits, 0.5), q(&p.waits, 0.99), q(&p.waits, 0.999), q(&p.waits, 1.0), q(&p.totals, 0.5), q(&p.totals, 0.99), q(&p.totals, 1.0));
+             *p = Probe::default();
+         }
+diff --git a/quinn/src/connection.rs b/quinn/src/connection.rs
+index 45a57c83..fe808091 100644
+--- a/quinn/src/connection.rs
++++ b/quinn/src/connection.rs
+@@ -1202,14 +1202,17 @@ impl State {
+         // The driver arms the loss-detection timer and sends what the congestion window left;
+         // waking it per call would cost the thread switch this path exists to avoid
+         let deadline = self.timer_deadline;
+-        if self.inner.has_unsent(id)
+-            || self
+-                .inner
+-                .poll_timeout()
+-                .is_some_and(|t| deadline.is_none_or(|d| t < d))
+-        {
++        // Experiment: leave the timer to the driver's next run, which the acknowledgements
++        // cause. A lost tail would then have no timer, so this is only for measuring.
++        if self.inner.has_unsent(id) {
+             proto::probe::wake();
+             self.wake();
++        } else if self
++            .inner
++            .poll_timeout()
++            .is_some_and(|t| deadline.is_none_or(|d| t < d))
++        {
++            proto::probe::timer();
+         }
+         proto::probe::add(7, mark);
+     }
+-- 
+2.43.0
+

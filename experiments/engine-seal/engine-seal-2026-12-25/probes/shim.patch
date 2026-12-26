@@ -1,0 +1,77 @@
+# against quinn 781c1d77
+--- a/quinn/dpdk/shim.c
++++ b/quinn/dpdk/shim.c
+@@ -26,7 +26,6 @@
+ #define QD_MAX_PORTS 32
+ #define QD_RING_SIZE 1024
+ #define QD_BURST 64
+-#define QD_POOL_CACHE 256
+ // Ring ports get this many TX queues; the rings allow several producers.
+ #define QD_RING_TX_QUEUES 4
+ 
+@@ -52,14 +51,6 @@
+     return -pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
+ }
+ 
+-// Gives the calling thread an lcore ID, and with it a cache of its own in every mbuf pool.
+-// It then sends from the mbufs its queue last freed, which are still in the CPU's caches,
+-// where the shared pool hands out the one unused for longest.
+-//
+-// shortcut: IDs are never returned, and a thread past DPDK's limit (RTE_MAX_LCORE, usually
+-// 128) goes without a cache. Unregister threads that exit if a program sends from many.
+-void qd_thread_register(void) { (void)rte_thread_register(); }
+-
+ #define QD_TX_CKSUM (RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_UDP_CKSUM)
+ 
+ // Configures one RX queue and up to `*tx_queues` TX queues on `port` (fewer if
+@@ -78,15 +69,14 @@
+     if (queues > info.max_tx_queues) queues = info.max_tx_queues;
+     if (queues == 0) queues = 1;
+     // A driver may hold a ring of sent mbufs per TX queue until it reclaims them,
+-    // on top of the RX ring and the bursts senders are filling. A sender's cache holds up to
+-    // half as much again as its size.
+-    unsigned mbufs = (queues + 2u) * QD_RING_SIZE + queues * QD_POOL_CACHE * 3 / 2 - 1;
++    // on top of the RX ring and the bursts senders are filling.
++    unsigned mbufs = (queues + 2u) * QD_RING_SIZE - 1;
+     char name[RTE_MEMPOOL_NAMESIZE];
+     snprintf(name, sizeof(name), "quinn_dpdk_%u", port);
+     // Senders are ordinary threads that the kernel may preempt inside the pool's
+     // ring. With DPDK's default handler every other thread then spins until that
+     // one runs again; with this one they do not wait for it.
+-    pools[port] = rte_pktmbuf_pool_create_by_ops(name, mbufs, QD_POOL_CACHE, 0, RTE_MBUF_DEFAULT_BUF_SIZE,
++    pools[port] = rte_pktmbuf_pool_create_by_ops(name, mbufs, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE,
+                                                  rte_eth_dev_socket_id(port), "ring_mt_rts");
+     if (pools[port] == NULL) {
+         return -rte_errno;
+@@ -305,18 +295,6 @@
+     pthread_mutex_unlock(&seal_session_lock);
+ }
+ 
+-// Writes a frame out of this core's caches and drops it from them. A BlueField-3's engine
+-// overwriting lines that a core still held slowed the threads on other cores too, by a tenth.
+-static void evict(const void *frame, uint32_t len) {
+-#ifdef __aarch64__
+-    // DPDK's RTE_CACHE_LINE_SIZE is 128 on Arm, where these cores have lines of 64
+-    for (uintptr_t line = (uintptr_t)frame & ~(uintptr_t)63; line < (uintptr_t)frame + len; line += 64)
+-        __asm__ volatile("dc civac, %0" : : "r"(line) : "memory");
+-#else
+-    (void)frame, (void)len;
+-#endif
+-}
+-
+ // Posts up to QD_BURST seals on queue pair `queue`. Returns how many it took.
+ uint16_t qd_seal_post(uint16_t queue, const struct qd_seal *seals, uint16_t n) {
+     struct qd_idle *idle = &seal_idle[queue];
+@@ -337,7 +315,6 @@
+         sym->aead.aad.phys_addr = rte_pktmbuf_iova_offset(s->mbuf, s->header_offset);
+         sym->aead.digest.data = rte_pktmbuf_mtod_offset(s->mbuf, uint8_t *, tag);
+         sym->aead.digest.phys_addr = rte_pktmbuf_iova_offset(s->mbuf, tag);
+-        evict(rte_pktmbuf_mtod(s->mbuf, void *), tag + QD_TAG);
+     }
+     uint16_t taken = rte_cryptodev_enqueue_burst(seal_dev, queue, ops, n);
+     // The ops not taken stay idle
+@@ -362,3 +339,4 @@
+ }
+ 
+ void qd_tx_free(struct rte_mbuf **mbufs, uint16_t n) { rte_pktmbuf_free_bulk(mbufs, n); }
++int qd_thread_register(void) { return getenv("QD_REG") ? rte_thread_register() : 0; }

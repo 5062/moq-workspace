@@ -1,0 +1,291 @@
+diff -ru '--exclude=target' '--exclude=.git' deps/quinn/quinn/dpdk/shim.c /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause-probes/quinn/dpdk/shim.c
+--- deps/quinn/quinn/dpdk/shim.c	2026-12-25 15:33:39.709500874 +0000
++++ /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause-probes/quinn/dpdk/shim.c	2026-12-25 15:33:26.134426238 +0000
+@@ -305,19 +305,6 @@
+     pthread_mutex_unlock(&seal_session_lock);
+ }
+ 
+-// Writes a frame out of this core's caches and drops it from them. A BlueField-3's engine
+-// overwriting lines that a core has modified slowed every other thread that shared data with
+-// that core.
+-static void evict(const void *frame, uint32_t len) {
+-#ifdef __aarch64__
+-    // DPDK's RTE_CACHE_LINE_SIZE is 128 on Arm, where these cores have lines of 64
+-    for (uintptr_t line = (uintptr_t)frame & ~(uintptr_t)63; line < (uintptr_t)frame + len; line += 64)
+-        __asm__ volatile("dc civac, %0" : : "r"(line) : "memory");
+-#else
+-    (void)frame, (void)len;
+-#endif
+-}
+-
+ // Posts up to QD_BURST seals on queue pair `queue`. Returns how many it took.
+ uint16_t qd_seal_post(uint16_t queue, const struct qd_seal *seals, uint16_t n) {
+     struct qd_idle *idle = &seal_idle[queue];
+@@ -338,7 +325,6 @@
+         sym->aead.aad.phys_addr = rte_pktmbuf_iova_offset(s->mbuf, s->header_offset);
+         sym->aead.digest.data = rte_pktmbuf_mtod_offset(s->mbuf, uint8_t *, tag);
+         sym->aead.digest.phys_addr = rte_pktmbuf_iova_offset(s->mbuf, tag);
+-        evict(rte_pktmbuf_mtod(s->mbuf, void *), tag + QD_TAG);
+     }
+     uint16_t taken = rte_cryptodev_enqueue_burst(seal_dev, queue, ops, n);
+     // The ops not taken stay idle
+diff -ru '--exclude=target' '--exclude=.git' deps/quinn/quinn/src/connection.rs /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause-probes/quinn/src/connection.rs
+--- deps/quinn/quinn/src/connection.rs	2026-12-25 04:44:51.993340246 +0000
++++ /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause-probes/quinn/src/connection.rs	2026-12-25 15:33:26.135426244 +0000
+@@ -260,7 +260,28 @@
+     type Output = Result<(), io::Error>;
+ 
+     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
++        use crate::runtime::dpdk::cause;
++        let t0 = Instant::now();
+         let conn = &mut *self.conn.state.lock("poll");
++        let t0 = cause::since(1, t0);
++        cause::compute();
++        let t0 = cause::since(2, t0);
++        cause::add(4, cause::touch(&*conn));
++        let t0 = cause::since(3, t0);
++        cause::add(0, 1);
++        let age = conn.last_now.map_or(u128::MAX, |t| (t0 - t).as_micros());
++        let bucket = [20, 50, 100, 200, 500, 1000].iter().position(|b| age < *b).unwrap_or(6);
++        cause::add(8 + bucket, 1);
++        let active = crate::runtime::dpdk::cause::ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
++        cause::add(6, active as u64);
++        struct Rest(Instant, usize);
++        impl Drop for Rest {
++            fn drop(&mut self) {
++                cause::since(16 + self.1, self.0);
++                cause::add(20 + self.1, 1);
++            }
++        }
++        let _rest = Rest(t0, match active { 0 => 0, 1..=3 => 1, 4..=6 => 2, _ => 3 });
+         let _guard = self.span.enter();
+ 
+         if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
+@@ -947,6 +968,7 @@
+                 buffered_transmit: None,
+                 #[cfg(quinn_dpdk)]
+                 engine_key: None,
++                last_now: None,
+             }),
+             shared: Shared::default(),
+             quic_trace_connection_id,
+@@ -1067,6 +1089,7 @@
+     /// place if the session gives no key for one
+     #[cfg(quinn_dpdk)]
+     engine_key: Option<(u64, Option<Arc<crate::runtime::dpdk::EngineKey>>)>,
++    last_now: Option<Instant>,
+ }
+ 
+ impl State {
+@@ -1164,6 +1187,7 @@
+         thread_local! {
+             static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+         }
++        crate::runtime::dpdk::cause::ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let now = self.runtime.now();
+         BUFFER.with_borrow_mut(|buf| {
+             buf.clear();
+@@ -1212,7 +1236,13 @@
+                     ok
+                 });
+             end_quic_trace_send(trace, sent, ok);
++            #[cfg(quinn_dpdk)]
++            if let (Some(socket), Some(first)) = (self.socket.dpdk(), datagrams.first()) {
++                socket.dummy(datagrams.len(), first.len());
++            }
+         });
++        self.last_now = Some(Instant::now());
++        crate::runtime::dpdk::cause::ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+         // The driver arms the loss-detection timer and sends what the congestion window left;
+         // waking it per call would cost the thread switch this path exists to avoid
+         let deadline = self.timer_deadline;
+diff -ru '--exclude=target' '--exclude=.git' deps/quinn/quinn/src/mutex.rs /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause-probes/quinn/src/mutex.rs
+--- deps/quinn/quinn/src/mutex.rs	2026-10-09 22:05:37.227582512 +0000
++++ /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause-probes/quinn/src/mutex.rs	2026-12-25 15:33:26.135426244 +0000
+@@ -133,7 +133,14 @@
+         /// Acquires the lock for a certain purpose
+         ///
+         /// The purpose will be recorded in the list of last lock owners
+-        pub(crate) fn lock(&self, _purpose: &'static str) -> MutexGuard<'_, T> {
++        pub(crate) fn lock(&self, purpose: &'static str) -> MutexGuard<'_, T> {
++            #[cfg(quinn_dpdk)]
++            if purpose == "poll" {
++                if let Ok(guard) = self.inner.try_lock() {
++                    return MutexGuard { guard };
++                }
++                crate::runtime::dpdk::cause::add(5, 1);
++            }
+             MutexGuard {
+                 guard: self.inner.lock().unwrap(),
+             }
+diff -ru '--exclude=target' '--exclude=.git' deps/quinn/quinn/src/runtime/dpdk.rs /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause-probes/quinn/src/runtime/dpdk.rs
+--- deps/quinn/quinn/src/runtime/dpdk.rs	2026-12-25 04:44:52.006340334 +0000
++++ /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause-probes/quinn/src/runtime/dpdk.rs	2026-12-25 15:33:26.135426244 +0000
+@@ -519,6 +519,7 @@
+                 next_report += DROP_REPORT_INTERVAL;
+                 self.report_drops(&mut reported);
+                 self.report_engine(&mut sealed);
++                cause::report();
+             }
+             self.sweep();
+             let n = unsafe {
+@@ -680,6 +681,7 @@
+                 // As in `transmit`
+                 let frame = unsafe { slice::from_raw_parts_mut(data[i], lens[i].into()) };
+                 write(frame, header, &buf[packet.datagram.clone()], true);
++                clean(frame);
+                 ffi::Seal {
+                     session: sessions[i],
+                     mbuf: mbufs[i],
+@@ -951,7 +953,69 @@
+ 
+     /// Whether [`seal`](Self::seal) has an engine.
+     pub(crate) fn has_engine(&self) -> bool {
+-        self.device.engine.is_some()
++        self.device.engine.is_some() && *DUMMY == 0
++    }
++
++    /// CAUSE: after a software-sealed copy, give the engine the same work on scratch mbufs.
++    pub(crate) fn dummy(&self, n: usize, len: usize) {
++        let Some(engine) = &self.device.engine else { return };
++        if *DUMMY == 0 || n == 0 || n > BURST {
++            return;
++        }
++        static KEY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++        let session = *KEY.get_or_init(|| unsafe {
++            ffi::qd_seal_session([7u8; 16].as_ptr(), 16, 12) as usize
++        }) as *mut c_void;
++        assert!(!session.is_null());
++        let queue = TX_QUEUE.with(|q| *q) % self.device.tx.len();
++        let _seals = engine.lanes[queue].seals.lock().unwrap();
++        let mut done = [ptr::null_mut::<c_void>(); BURST];
++        let mut sealed = [0u8; BURST];
++        let k = unsafe { ffi::qd_seal_collect(queue as u16, done.as_mut_ptr(), sealed.as_mut_ptr()) };
++        if k > 0 {
++            unsafe { ffi::qd_tx_free(done.as_mut_ptr(), k) };
++            let ok = sealed[..k as usize].iter().filter(|s| **s != 0).count() as u64;
++            engine.sealed.fetch_add(ok, Ordering::Relaxed);
++            engine.failed.fetch_add(u64::from(k) - ok, Ordering::Relaxed);
++        }
++        let lens = [(HEADERS + len) as u16; BURST];
++        if *DUMMY == 3 {
++            let t = Instant::now();
++            while t.elapsed().as_nanos() < 6600 {
++                std::hint::spin_loop();
++            }
++            return;
++        }
++        if *DUMMY == 4 {
++            thread_local!(static B: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 1 << 17]));
++            B.with_borrow_mut(|b| unsafe { ptr::write_bytes(b.as_mut_ptr(), 0x5a, 3 * n * (HEADERS + len)) });
++            std::hint::black_box(());
++            return;
++        }
++        let Some((mut mbufs, data)) = self.device.alloc(&lens[..n], false) else { return };
++        let asked: [ffi::Seal; BURST] = std::array::from_fn(|i| {
++            if i >= n {
++                return ffi::Seal::NONE;
++            }
++            if *DUMMY == 2 || *DUMMY == 5 {
++                unsafe { ptr::write_bytes(data[i], 0x5a, lens[i].into()) };
++                clean(unsafe { slice::from_raw_parts(data[i], lens[i].into()) });
++            }
++            ffi::Seal {
++                session,
++                mbuf: mbufs[i],
++                header_offset: HEADERS as u32,
++                header_len: 12,
++                payload_len: (len - 12 - TAG) as u32,
++                nonce: [i as u8; 12],
++            }
++        });
++        let taken = if *DUMMY == 5 { 0 } else {
++            usize::from(unsafe { ffi::qd_seal_post(queue as u16, asked.as_ptr(), n as u16) })
++        };
++        if taken < n {
++            unsafe { ffi::qd_tx_free(mbufs[taken..].as_mut_ptr(), (n - taken) as u16) };
++        }
+     }
+ 
+     /// Sends `packets` of `buf` once the engine has sealed them under `key`, without waiting
+@@ -990,6 +1054,80 @@
+     }
+ }
+ 
++static CLEAN: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
++    std::env::var("QD_CLEAN").map_or(0, |v| v.parse().unwrap())
++});
++
++/// CAUSE: writes `frame`'s lines back out of this core's caches, 1 keeping and 2 dropping them.
++fn clean(frame: &[u8]) {
++    #[cfg(target_arch = "aarch64")]
++    if *CLEAN != 0 {
++        let start = frame.as_ptr() as usize & !63;
++        for line in (start..frame.as_ptr() as usize + frame.len()).step_by(64) {
++            unsafe {
++                if *CLEAN == 1 {
++                    std::arch::asm!("dc cvac, {}", in(reg) line, options(nostack));
++                } else {
++                    std::arch::asm!("dc civac, {}", in(reg) line, options(nostack));
++                }
++            }
++        }
++    }
++    let _ = frame;
++}
++
++/// CAUSE: per-thread sums, reported once a second.
++pub(crate) mod cause {
++    use super::*;
++    pub(crate) const N: usize = 40;
++    static ALL: Mutex<Vec<&'static [AtomicU64; N]>> = Mutex::new(Vec::new());
++    thread_local!(static MINE: &'static [AtomicU64; N] = {
++        let mine: &'static [AtomicU64; N] = Box::leak(Box::new(std::array::from_fn(|_| AtomicU64::new(0))));
++        ALL.lock().unwrap().push(mine);
++        mine
++    });
++    pub(crate) static ACTIVE: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) fn add(i: usize, v: u64) {
++        MINE.with(|m| m[i].store(m[i].load(Ordering::Relaxed) + v, Ordering::Relaxed));
++    }
++    pub(crate) fn since(i: usize, from: Instant) -> Instant {
++        let now = Instant::now();
++        add(i, (now - from).as_nanos() as u64);
++        now
++    }
++    pub(crate) fn report() {
++        let mut sums = [0u64; N];
++        for t in ALL.lock().unwrap().iter() {
++            for (s, v) in sums.iter_mut().zip(t.iter()) {
++                *s += v.load(Ordering::Relaxed);
++            }
++        }
++        eprintln!("CAUSE {sums:?}");
++    }
++    /// Loads one word of each line of `value`, each load waiting for the last.
++    pub(crate) fn touch<T>(value: &T) -> u64 {
++        let lines = std::mem::size_of::<T>() / 64;
++        let base = value as *const T as *const u8;
++        let mut at = 0usize;
++        for i in 0..lines {
++            let line = (i * 7919 + (at & 0)) % lines;
++            at = unsafe { ptr::read_volatile(base.add(line * 64) as *const usize) };
++            std::hint::black_box(at);
++        }
++        lines as u64
++    }
++    pub(crate) fn compute() {
++        let mut x = 1u64;
++        for _ in 0..200 {
++            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
++        }
++    }
++}
++
++static DUMMY: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
++    std::env::var("QD_DUMMY").map_or(0, |v| v.parse().unwrap())
++});
++
+ #[derive(Debug)]
+ struct AlwaysWritable;
+ 

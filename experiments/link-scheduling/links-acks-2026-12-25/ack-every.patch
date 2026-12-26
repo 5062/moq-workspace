@@ -1,0 +1,22 @@
+diff --git a/rs/moq-native/src/quinn.rs b/rs/moq-native/src/quinn.rs
+index 33024e3d..843610c2 100644
+--- a/rs/moq-native/src/quinn.rs
++++ b/rs/moq-native/src/quinn.rs
+@@ -78,6 +78,17 @@ fn apply_transport(transport: &mut quinn::TransportConfig, quic: &Resolved) {
+ 	}
+ 
+ 	transport.congestion_controller_factory(congestion_factory(quic.congestion()));
++
++	// Experiment only: MOQ_ACK_EVERY=PACKETS,MILLISECONDS asks the peer to acknowledge that rarely.
++	if let Ok(every) = std::env::var("MOQ_ACK_EVERY") {
++		let (packets, ms) = every.split_once(',').expect("MOQ_ACK_EVERY is PACKETS,MILLISECONDS");
++		let packets: u32 = packets.parse().expect("MOQ_ACK_EVERY packets");
++		let mut acks = quinn::AckFrequencyConfig::default();
++		acks.ack_eliciting_threshold((packets - 1).into());
++		acks.max_ack_delay(Some(std::time::Duration::from_millis(ms.parse().expect("MOQ_ACK_EVERY ms"))));
++		transport.ack_frequency_config(Some(acks));
++		tracing::info!(packets, ms, "asking peers to acknowledge less often");
++	}
+ }
+ 
+ /// The quinn controller factory for a congestion control family. quinn's BBR is v1.

@@ -1,0 +1,5 @@
+  canary compute   mean 0.955 p50 0.944 p90 0.945 p95-99 0.944 ns/step
+  canary L1 32K    mean 3.927 p50 3.834 p90 4.378 p95-99 4.904 ns/step
+  canary L2 256K   mean 23.122 p50 21.448 p90 30.603 p95-99 39.281 ns/step
+  canary L3 4M     mean 66.934 p50 64.470 p90 91.855 p95-99 113.150 ns/step
+  canary DRAM 256M mean 301.114 p50 298.000 p90 315.050 p95-99 368.771 ns/step

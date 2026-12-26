@@ -1,0 +1,159 @@
+# against quinn 781c1d77
+--- a/quinn/src/runtime/dpdk.rs
++++ b/quinn/src/runtime/dpdk.rs
+@@ -77,7 +77,6 @@
+     extern "C" {
+         pub(super) fn qd_init(argc: c_int, argv: *mut *mut c_char) -> c_int;
+         pub(super) fn qd_pin_main_lcore() -> c_int;
+-        pub(super) fn qd_thread_register();
+         pub(super) fn qd_port_start(
+             port: u16,
+             tx_queues: *mut u16,
+@@ -102,6 +101,7 @@
+         pub(super) fn qd_seal_session_free(session: *mut c_void);
+         pub(super) fn qd_seal_post(queue: u16, seals: *const Seal, n: u16) -> u16;
+         pub(super) fn qd_seal_collect(queue: u16, mbufs: *mut *mut c_void, sealed: *mut u8) -> u16;
++        pub(super) fn qd_thread_register() -> c_int;
+         pub(super) fn qd_tx_free(mbufs: *mut *mut c_void, n: u16);
+     }
+ 
+@@ -127,13 +127,24 @@
+     }
+ }
+ 
++// PROBE
++static RX: AtomicU64 = AtomicU64::new(0);
++static DRIVER: AtomicU64 = AtomicU64::new(0);
++pub(crate) static T: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
++pub(crate) fn t(i: usize, from: Instant) -> Instant {
++    let now = Instant::now();
++    T[i].fetch_add((now - from).as_nanos() as u64, Ordering::Relaxed);
++    now
++}
++
+ static NEXT_TX_QUEUE: AtomicUsize = AtomicUsize::new(0);
+ 
+ thread_local! {
+     /// This thread's transmit queue, modulo a device's queue count: threads take
+-    /// queues in the order they first send. Taking one also gets the thread a packet cache.
++    /// queues in the order they first send.
+     static TX_QUEUE: usize = {
+-        unsafe { ffi::qd_thread_register() };
++        let rc = unsafe { ffi::qd_thread_register() };
++        if rc != 0 { eprintln!("rte_thread_register {rc}"); }
+         NEXT_TX_QUEUE.fetch_add(1, Ordering::Relaxed)
+     };
+ }
+@@ -519,6 +530,7 @@
+                 next_report += DROP_REPORT_INTERVAL;
+                 self.report_drops(&mut reported);
+                 self.report_engine(&mut sealed);
++                tracing::info!(rx = RX.load(Ordering::Relaxed), driver = DRIVER.load(Ordering::Relaxed), t = ?T, "PROBE");
+             }
+             self.sweep();
+             let n = unsafe {
+@@ -593,15 +605,19 @@
+     /// [`write`]). Frames the pool or queue has no room for are dropped and
+     /// counted, like a full socket buffer; quinn recovers them as loss.
+     fn transmit(&self, lens: &[u16], csum_offload: bool, mut fill: impl FnMut(&mut [u8])) {
++        let t0 = Instant::now();
+         let Some((mut mbufs, data)) = self.alloc(lens, csum_offload) else {
+             return;
+         };
++        let t0 = t(0, t0);
+         for (i, &len) in lens.iter().enumerate() {
+             // qd_tx_alloc gave each mbuf `len` bytes of data that nothing else holds.
+             fill(unsafe { slice::from_raw_parts_mut(data[i], len.into()) });
+         }
++        let t0 = t(1, t0);
+         let queue = TX_QUEUE.with(|q| *q) % self.tx.len();
+         self.send(queue, &mut mbufs[..lens.len()]);
++        t(6, t0);
+     }
+ 
+     /// Takes an mbuf from the pool for each entry of `lens`, and the data of each, or counts
+@@ -658,6 +674,7 @@
+     ) {
+         let queue = TX_QUEUE.with(|q| *q) % self.tx.len();
+         let lane = &engine.lanes[queue];
++        let t0 = Instant::now();
+         for packets in packets.chunks(BURST) {
+             let n = packets.len();
+             let mut sessions = [ptr::null_mut::<c_void>(); BURST];
+@@ -673,6 +690,7 @@
+             let Some((mut mbufs, data)) = self.alloc(&lens[..n], self.checksum_offload) else {
+                 continue;
+             };
++            let t0 = t(0, t0);
+             let asked: [ffi::Seal; BURST] = std::array::from_fn(|i| {
+                 let Some(packet) = packets.get(i) else {
+                     return ffi::Seal::NONE;
+@@ -690,11 +708,14 @@
+                 }
+             });
+ 
++            let t0 = t(1, t0);
+             let mut seals = lane.seals.lock().unwrap();
+             while seals.frames.len() + n > SEAL_DEPTH {
+                 self.collect(engine, queue, &mut seals);
+             }
++            let t0 = t(2, t0);
+             let taken = unsafe { ffi::qd_seal_post(queue as u16, asked.as_ptr(), n as u16) };
++            t(3, t0);
+             let taken = usize::from(taken);
+             if taken < n {
+                 unsafe { ffi::qd_tx_free(mbufs[taken..].as_mut_ptr(), (n - taken) as u16) };
+@@ -723,8 +744,10 @@
+     fn collect(&self, engine: &Engine, queue: usize, seals: &mut Seals) -> usize {
+         let mut mbufs = [ptr::null_mut::<c_void>(); BURST];
+         let mut sealed = [0u8; BURST];
++        let t0 = Instant::now();
+         let n =
+             unsafe { ffi::qd_seal_collect(queue as u16, mbufs.as_mut_ptr(), sealed.as_mut_ptr()) };
++        let t0 = t(4, t0);
+         let finished = seals.done..seals.done + usize::from(n);
+         seals.done = finished.end;
+         for (i, frame) in seals.frames.range_mut(finished).enumerate() {
+@@ -747,6 +770,7 @@
+             }
+         }
+ 
++        let t0 = t(5, t0);
+         let mut sent = 0;
+         while let Some(last) = seals.frames.range(..seals.done).position(|f| f.last) {
+             let mut kept = 0;
+@@ -763,6 +787,7 @@
+             seals.done -= last + 1;
+             sent += last + 1;
+         }
++        t(6, t0);
+         engine.lanes[queue]
+             .busy
+             .store(!seals.frames.is_empty(), Ordering::Relaxed);
+@@ -819,6 +844,7 @@
+         let Some(inbox) = self.sockets.lock().unwrap().get(&frame.dst_port).cloned() else {
+             return;
+         };
++        RX.fetch_add(1, Ordering::Relaxed);
+         let mut state = inbox.state.lock().unwrap();
+         if state.queue.len() >= INBOX_LIMIT {
+             self.rx_inbox_full.fetch_add(1, Ordering::Relaxed);
+@@ -981,11 +1007,17 @@
+         let Some(engine) = &self.device.engine else {
+             return;
+         };
++        let t0 = Instant::now();
++        let mut waited = false;
+         while key.pending.load(Ordering::Acquire) > 0 {
++            waited = true;
+             let queue = key.lane.load(Ordering::Relaxed);
+             let mut seals = engine.lanes[queue].seals.lock().unwrap();
+             let n = self.device.collect(engine, queue, &mut seals);
+-            engine.swept.fetch_add(n as u64, Ordering::Relaxed);
++            DRIVER.fetch_add(n as u64, Ordering::Relaxed);
++        }
++        if waited {
++            t(7, t0);
+         }
+     }
+ }

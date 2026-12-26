@@ -1,0 +1,59 @@
+diff -ru '--exclude=target' '--exclude=.git' deps/quinn/quinn/dpdk/shim.c /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause/quinn/dpdk/shim.c
+--- deps/quinn/quinn/dpdk/shim.c	2026-12-25 15:33:39.709500874 +0000
++++ /tmp/claude-1000/-home-USER-moq-workspace/e08943cb-14b9-410d-a1a9-c7949a3550e3/scratchpad/quinn-cause/quinn/dpdk/shim.c	2026-12-25 15:33:39.790501320 +0000
+@@ -202,10 +202,26 @@
+     return 0;
+ }
+ 
++static int ab;
++// Writes a frame out of this core's caches and drops it from them. A BlueField-3's engine
++// overwriting lines that a core has modified slowed every other thread that shared data with
++// that core.
++static void evict(const void *frame, uint32_t len) {
++#ifdef __aarch64__
++    // DPDK's RTE_CACHE_LINE_SIZE is 128 on Arm, where these cores have lines of 64
++    for (uintptr_t line = (uintptr_t)frame & ~(uintptr_t)63; line < (uintptr_t)frame + len; line += 64)
++        __asm__ volatile("dc civac, %0" : : "r"(line) : "memory");
++#else
++    (void)frame, (void)len;
++#endif
++}
++
+ // Sends `n` mbufs from qd_tx_alloc on TX queue `queue`. Returns how many the
+ // driver accepted; the rest are freed, as a full NIC queue drops them.
+ // Callers serialize calls per queue: a DPDK TX queue is not thread safe.
++__attribute__((constructor)) static void ab_init(void) { const char *e = getenv("QD_CLEAN"); ab = e ? atoi(e) : 0; }
+ uint16_t qd_tx_send(uint16_t port, uint16_t queue, struct rte_mbuf **mbufs, uint16_t n) {
++    if (ab == 3) for (int i = 0; i < n; i++) evict(rte_pktmbuf_mtod(mbufs[i], void *), rte_pktmbuf_data_len(mbufs[i]));
+     uint16_t sent = rte_eth_tx_burst(port, queue, mbufs, n);
+     if (sent < n) rte_pktmbuf_free_bulk(mbufs + sent, n - sent);
+     return sent;
+@@ -305,19 +321,6 @@
+     pthread_mutex_unlock(&seal_session_lock);
+ }
+ 
+-// Writes a frame out of this core's caches and drops it from them. A BlueField-3's engine
+-// overwriting lines that a core has modified slowed every other thread that shared data with
+-// that core.
+-static void evict(const void *frame, uint32_t len) {
+-#ifdef __aarch64__
+-    // DPDK's RTE_CACHE_LINE_SIZE is 128 on Arm, where these cores have lines of 64
+-    for (uintptr_t line = (uintptr_t)frame & ~(uintptr_t)63; line < (uintptr_t)frame + len; line += 64)
+-        __asm__ volatile("dc civac, %0" : : "r"(line) : "memory");
+-#else
+-    (void)frame, (void)len;
+-#endif
+-}
+-
+ // Posts up to QD_BURST seals on queue pair `queue`. Returns how many it took.
+ uint16_t qd_seal_post(uint16_t queue, const struct qd_seal *seals, uint16_t n) {
+     struct qd_idle *idle = &seal_idle[queue];
+@@ -338,7 +341,7 @@
+         sym->aead.aad.phys_addr = rte_pktmbuf_iova_offset(s->mbuf, s->header_offset);
+         sym->aead.digest.data = rte_pktmbuf_mtod_offset(s->mbuf, uint8_t *, tag);
+         sym->aead.digest.phys_addr = rte_pktmbuf_iova_offset(s->mbuf, tag);
+-        evict(rte_pktmbuf_mtod(s->mbuf, void *), tag + QD_TAG);
++        if (ab == 2) evict(rte_pktmbuf_mtod(s->mbuf, void *), tag + QD_TAG);
+     }
+     uint16_t taken = rte_cryptodev_enqueue_burst(seal_dev, queue, ops, n);
+     // The ops not taken stay idle

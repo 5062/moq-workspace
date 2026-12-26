@@ -1,0 +1,43 @@
+From 1c4cca9839eb62986fdc4c1158825bb7b0a07cae Mon Sep 17 00:00:00 2001
+From: 5062 <33339659+5062@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:56:36 +0000
+Subject: [PATCH 1/2] Pin the load probe, several tracks per subscriber
+ (throwaway)
+
+---
+ deps/quinn                           | 2 +-
+ python/src/moq_trace/run/commands.py | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/deps/quinn b/deps/quinn
+index ba57399..d276504 160000
+--- a/deps/quinn
++++ b/deps/quinn
+@@ -1 +1 @@
+-Subproject commit ba573998d1d283f4cf514d6eb5bb08647da0ec94
++Subproject commit d2765049c7de288fb2f2fd8551f33b88521d5387
+diff --git a/python/src/moq_trace/run/commands.py b/python/src/moq_trace/run/commands.py
+index 4c54b5b..5852021 100644
+--- a/python/src/moq_trace/run/commands.py
++++ b/python/src/moq_trace/run/commands.py
+@@ -80,7 +80,7 @@ def commands(config: ExperimentConfig, placement: Placement, peer_cpus: Sequence
+     """
+ 
+     publisher = _peer(config, placement, "publisher", peer_cpus)
+-    publisher.extend(["--name", "relay-latency", "--connections", "1", "--broadcasts", "1", "--subscribe", "0"])
++    publisher.extend(["--name", "relay-latency", "--connections", "1", "--broadcasts", __import__("os").environ.get("PROBE_TRACKS", "1"), "--subscribe", "0"])
+     subscriber = _peer(config, placement, "subscriber", peer_cpus)
+     # One session per subscriber, each taking a single subscription, so the relay
+     # emits `subscribers` copies of every group for the analysis to compare against.
+@@ -93,7 +93,7 @@ def commands(config: ExperimentConfig, placement: Placement, peer_cpus: Sequence
+             "--broadcasts",
+             "0",
+             "--subscribe",
+-            "1",
++            __import__("os").environ.get("PROBE_TRACKS", "1"),
+         ]
+     )
+     return CommandSet(relay=tuple(_relay(config, placement)), publisher=tuple(publisher), subscriber=tuple(subscriber))
+-- 
+2.43.0
+

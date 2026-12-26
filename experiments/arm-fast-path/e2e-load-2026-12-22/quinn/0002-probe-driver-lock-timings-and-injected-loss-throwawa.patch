@@ -1,0 +1,118 @@
+From d2765049c7de288fb2f2fd8551f33b88521d5387 Mon Sep 17 00:00:00 2001
+From: 5062 <33339659+5062@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:56:36 +0000
+Subject: [PATCH 2/2] probe: driver lock timings and injected loss (throwaway)
+
+---
+ quinn-proto/src/probe.rs  | 22 ++++++++++++++++++++++
+ quinn/src/connection.rs   | 10 ++++++++++
+ quinn/src/runtime/dpdk.rs | 27 +++++++++++++++++++++++++++
+ 3 files changed, 59 insertions(+)
+
+diff --git a/quinn-proto/src/probe.rs b/quinn-proto/src/probe.rs
+index 90212df3..a9e57846 100644
+--- a/quinn-proto/src/probe.rs
++++ b/quinn-proto/src/probe.rs
+@@ -7,6 +7,7 @@ pub const COPIES: u32 = 10_000;
+ #[derive(Default)]
+ pub struct Probe { pub ns: [u64; 9], pub packets: u64, pub copies: u32, pub wakes: u32, pub contended: u32, pub waits: Vec<u32>, pub totals: Vec<u32> }
+ thread_local!(static P: RefCell<Probe> = RefCell::new(Probe::default()));
++pub type Mark = (Instant, Instant);
+ pub fn now() -> Instant { Instant::now() }
+ pub fn add(i: usize, from: Instant) -> Instant { let t = Instant::now(); P.with_borrow_mut(|p| p.ns[i] = p.ns[i].wrapping_add((t - from).as_nanos() as u64)); t }
+ pub fn seal(from: Instant) { let d = from.elapsed().as_nanos() as u64; P.with_borrow_mut(|p| { p.ns[5] += d; p.ns[4] = p.ns[4].wrapping_sub(d); }) }
+@@ -28,3 +29,24 @@ pub fn copy(wait: u64, contended: bool, start: Instant) {
+         }
+     })
+ }
++
++/// The connection driver's side: how long it waited for the lock and then held it.
++#[derive(Default)]
++struct Driver { waits: Vec<u32>, holds: Vec<u32>, contended: u32 }
++thread_local!(static D: RefCell<Driver> = RefCell::new(Driver::default()));
++pub fn driver(start: Instant, locked: Instant, contended: bool) {
++    let end = Instant::now();
++    D.with_borrow_mut(|d| {
++        d.waits.push((locked - start).as_nanos() as u32); d.holds.push((end - locked).as_nanos() as u32); d.contended += u32::from(contended);
++        if d.waits.len() == 20_000 {
++            let mean = |v: &Vec<u32>| v.iter().map(|x| *x as u64).sum::<u64>() as f64 / v.len() as f64 / 1e3;
++            let (mw, mh) = (mean(&d.waits), mean(&d.holds));
++            d.waits.sort_unstable(); d.holds.sort_unstable();
++            let q = |v: &Vec<u32>, q: f64| v[((v.len() - 1) as f64 * q) as usize] as f64 / 1e3;
++            eprintln!("DRIVER {} contended={:.4} wait={:.2} hold={:.2} | wait p50={:.2} p99={:.2} p99.9={:.2} max={:.1} | hold p50={:.2} p99={:.2} max={:.1}",
++                std::thread::current().name().unwrap_or("?"), d.contended as f64 / 20_000.0, mw, mh,
++                q(&d.waits, 0.5), q(&d.waits, 0.99), q(&d.waits, 0.999), q(&d.waits, 1.0), q(&d.holds, 0.5), q(&d.holds, 0.99), q(&d.holds, 1.0));
++            *d = Driver::default();
++        }
++    })
++}
+diff --git a/quinn/src/connection.rs b/quinn/src/connection.rs
+index 45a57c83..52900943 100644
+--- a/quinn/src/connection.rs
++++ b/quinn/src/connection.rs
+@@ -260,7 +260,17 @@ impl Future for ConnectionDriver {
+     type Output = Result<(), io::Error>;
+ 
+     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
++        let start = proto::probe::now();
++        let contended = self.conn.state.is_locked();
+         let conn = &mut *self.conn.state.lock("poll");
++        let locked = proto::probe::now();
++        struct Held(proto::probe::Mark, bool);
++        impl Drop for Held {
++            fn drop(&mut self) {
++                proto::probe::driver(self.0.0, self.0.1, self.1);
++            }
++        }
++        let _held = Held((start, locked), contended);
+         let _guard = self.span.enter();
+ 
+         if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
+diff --git a/quinn/src/runtime/dpdk.rs b/quinn/src/runtime/dpdk.rs
+index 6c65ac80..8771a33d 100644
+--- a/quinn/src/runtime/dpdk.rs
++++ b/quinn/src/runtime/dpdk.rs
+@@ -517,6 +517,29 @@ impl UdpPoller for AlwaysWritable {
+     }
+ }
+ 
++/// Throwaway: true for a random `QUINN_PROBE_LOSS` share of the packets
++fn lose() -> bool {
++    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    thread_local!(static STATE: std::cell::Cell<u64> = std::cell::Cell::new({
++        let here = 0u8;
++        (&raw const here as u64) | 1
++    }));
++    let share = *SHARE.get_or_init(|| {
++        let share = std::env::var("QUINN_PROBE_LOSS").map_or(0.0, |v| v.parse::<f64>().unwrap());
++        eprintln!("PROBELOSS {share}");
++        (share * u32::MAX as f64) as u64
++    });
++    share > 0
++        && STATE.with(|s| {
++            let mut x = s.get();
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            s.set(x);
++            (x >> 32) < share
++        })
++}
++
+ impl AsyncUdpSocket for DpdkSocket {
+     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+         Box::pin(AlwaysWritable)
+@@ -561,6 +584,10 @@ impl AsyncUdpSocket for DpdkSocket {
+         let offload = device.checksum_offload;
+         device.transmit(&lens[..segments], offload, |frame| {
+             write(frame, &header, payloads.next().unwrap(), offload);
++            if lose() {
++                // The peer cannot open a packet with a wrong tag, so it is as good as lost
++                *frame.last_mut().unwrap() ^= 1;
++            }
+         });
+         Ok(())
+     }
+-- 
+2.43.0
+

@@ -1,0 +1,3 @@
+cd /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/quinn-trace && cargo test --release --no-run -p quinn --lib --target-dir /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/target-rel2 2>&1 | grep -A9 '^error'
+B=$(ls -t /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/target-rel2/release/deps/quinn-* | grep -v '\.d$' | head -1)
+QUINN_DROP_ONE_IN=20000 QUINN_ACKS=later timeout 60 $B --ignored --nocapture objects_under_loss > /tmp/claude-1000/-home-USER-moq-workspace/354f85ff-2b26-41ac-95cb-5d10e21629e5/scratchpad/tr.txt 2>&1

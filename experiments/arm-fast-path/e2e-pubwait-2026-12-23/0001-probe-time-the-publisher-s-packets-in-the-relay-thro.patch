@@ -1,0 +1,227 @@
+From cb8850fb7a31baa9a2704178ce63893653172e70 Mon Sep 17 00:00:00 2001
+From: 5062 <33339659+5062@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:57:25 +0000
+Subject: [PATCH] probe: time the publisher's packets in the relay (throwaway)
+
+---
+ quinn-proto/src/connection/mod.rs |  4 ++
+ quinn/src/connection.rs           |  5 +++
+ quinn/src/endpoint.rs             |  1 +
+ quinn/src/lib.rs                  |  1 +
+ quinn/src/pubprobe.rs             | 70 +++++++++++++++++++++++++++++++
+ quinn/src/runtime/dpdk.rs         | 10 +++++
+ quinn/src/send_stream.rs          |  1 +
+ 7 files changed, 92 insertions(+)
+ create mode 100644 quinn/src/pubprobe.rs
+
+diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.rs
+index f09c9247..fb32f5b7 100644
+--- a/quinn-proto/src/connection/mod.rs
++++ b/quinn-proto/src/connection/mod.rs
+@@ -140,6 +140,8 @@ use timer::{Timer, TimerTable};
+ /// call to [`handle_event`](Self::handle_event) at that same instant; however
+ /// events or timeouts with different instants must not be interleaved.
+ pub struct Connection {
++    /// Throwaway probe: full-size datagrams received
++    pub probe_big: u64,
+     endpoint_config: Arc<EndpointConfig>,
+     config: Arc<TransportConfig>,
+     rng: StdRng,
+@@ -307,6 +309,7 @@ impl Connection {
+         });
+         let mut rng = StdRng::from_seed(rng_seed);
+         let mut this = Self {
++            probe_big: 0,
+             endpoint_config,
+             crypto,
+             handshake_cid: loc_cid,
+@@ -1573,6 +1576,7 @@ impl Connection {
+ 
+                 self.stats.udp_rx.datagrams += 1;
+                 self.stats.udp_rx.bytes += first_decode.len() as u64;
++                self.probe_big += u64::from(first_decode.len() > 1000);
+                 let data_len = first_decode.len();
+ 
+                 let trace = match (&timing, handling_ns) {
+diff --git a/quinn/src/connection.rs b/quinn/src/connection.rs
+index 5519a9fb..f7ce0708 100644
+--- a/quinn/src/connection.rs
++++ b/quinn/src/connection.rs
+@@ -260,8 +260,10 @@ impl Future for ConnectionDriver {
+     type Output = Result<(), io::Error>;
+ 
+     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
++        let _busy = crate::pubprobe::Busy::new(1);
+         let conn = &mut *self.conn.state.lock("poll");
+         let _guard = self.span.enter();
++        let big = conn.inner.probe_big;
+ 
+         if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
+             conn.terminate(e, &self.conn.shared);
+@@ -274,6 +276,9 @@ impl Future for ConnectionDriver {
+             }
+         })?;
+ 
++        if conn.inner.probe_big > big {
++            crate::pubprobe::rec("drive", conn.inner.probe_big - big);
++        }
+         // If a timer expires, there might be more to transmit. When we transmit something, we
+         // might need to reset a timer. Hence, we must loop until neither happens.
+         keep_going |= conn.drive_timer(cx);
+diff --git a/quinn/src/endpoint.rs b/quinn/src/endpoint.rs
+index 65ba807c..b05bab1d 100644
+--- a/quinn/src/endpoint.rs
++++ b/quinn/src/endpoint.rs
+@@ -367,6 +367,7 @@ impl Future for EndpointDriver {
+     type Output = Result<(), io::Error>;
+ 
+     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
++        let _busy = crate::pubprobe::Busy::new(0);
+         let mut endpoint = self.0.state.lock().unwrap();
+         if endpoint.driver.is_none() {
+             endpoint.driver = Some(cx.waker().clone());
+diff --git a/quinn/src/lib.rs b/quinn/src/lib.rs
+index f403ac48..7fec5034 100644
+--- a/quinn/src/lib.rs
++++ b/quinn/src/lib.rs
+@@ -44,6 +44,7 @@
+ use std::sync::Arc;
+ 
+ mod connection;
++mod pubprobe;
+ mod endpoint;
+ mod incoming;
+ mod mutex;
+diff --git a/quinn/src/pubprobe.rs b/quinn/src/pubprobe.rs
+new file mode 100644
+index 00000000..f7a6d328
+--- /dev/null
++++ b/quinn/src/pubprobe.rs
+@@ -0,0 +1,70 @@
++//! Throwaway: how the relay handles the publisher's packets, and what its workers do meanwhile.
++//! Not for merging.
++#![cfg_attr(not(quinn_dpdk), allow(dead_code))]
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, Once, OnceLock};
++use std::time::{Duration, Instant};
++
++const MS: usize = 90_000;
++/// Per millisecond: endpoint driver ns and polls, connection driver ns and polls, streams
++/// finished, deepest inbox.
++static B: [[AtomicU64; MS]; 6] = [const { [const { AtomicU64::new(0) }; MS] }; 6];
++static R: Mutex<Vec<(u64, &str, u64)>> = Mutex::new(Vec::new());
++
++pub(crate) fn now() -> u64 {
++    static EPOCH: OnceLock<Instant> = OnceLock::new();
++    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
++}
++
++fn at(ns: u64) -> usize {
++    ((ns / 1_000_000) as usize).min(MS - 1)
++}
++
++pub(crate) fn count(kind: usize) {
++    B[kind][at(now())].fetch_add(1, Relaxed);
++}
++
++pub(crate) fn depth(n: u64) {
++    B[5][at(now())].fetch_max(n, Relaxed);
++}
++
++pub(crate) struct Busy(usize, u64);
++
++impl Busy {
++    pub(crate) fn new(kind: usize) -> Self {
++        Self(kind, now())
++    }
++}
++
++impl Drop for Busy {
++    fn drop(&mut self) {
++        let end = now();
++        B[self.0 * 2][at(end)].fetch_add(end - self.1, Relaxed);
++        B[self.0 * 2 + 1][at(end)].fetch_add(1, Relaxed);
++    }
++}
++
++pub(crate) fn rec(what: &'static str, value: u64) {
++    static WRITER: Once = Once::new();
++    WRITER.call_once(|| {
++        std::thread::spawn(|| {
++            let mut done = 0;
++            loop {
++                std::thread::sleep(Duration::from_millis(900));
++                use std::fmt::Write;
++                let mut out = String::new();
++                for (t, what, v) in std::mem::take(&mut *R.lock().unwrap()) {
++                    let _ = writeln!(out, "PUB {t} {what} {v}");
++                }
++                let end = at(now()).saturating_sub(5).max(done);
++                for ms in done..end {
++                    let v = B.each_ref().map(|b| b[ms].load(Relaxed));
++                    let _ = writeln!(out, "MS {ms} {} {} {} {} {} {}", v[0], v[1], v[2], v[3], v[4], v[5]);
++                }
++                done = end;
++                eprint!("{out}");
++            }
++        });
++    });
++    R.lock().unwrap().push((now(), what, value));
++}
+diff --git a/quinn/src/runtime/dpdk.rs b/quinn/src/runtime/dpdk.rs
+index 6c65ac80..c3bba725 100644
+--- a/quinn/src/runtime/dpdk.rs
++++ b/quinn/src/runtime/dpdk.rs
+@@ -434,6 +434,11 @@ impl Device {
+             return;
+         };
+         let mut state = inbox.state.lock().unwrap();
++        crate::pubprobe::depth(state.queue.len() as u64);
++        let arrived = if frame.payload.len() > 1000 { crate::pubprobe::now() } else { 0 };
++        if arrived > 0 {
++            crate::pubprobe::rec("in", state.queue.len() as u64);
++        }
+         if state.queue.len() >= INBOX_LIMIT {
+             self.rx_inbox_full.fetch_add(1, Ordering::Relaxed);
+             return;
+@@ -445,6 +450,7 @@ impl Device {
+             ecn: frame.ecn,
+             data: frame.payload.to_vec(),
+             at,
++            arrived,
+         });
+         let waker = state.waker.take();
+         drop(state);
+@@ -471,6 +477,7 @@ struct Datagram {
+     ecn: u8,
+     data: Vec<u8>,
+     at: Option<u64>,
++    arrived: u64,
+ }
+ 
+ /// A UDP socket on a [`Device`].
+@@ -581,6 +588,9 @@ impl AsyncUdpSocket for DpdkSocket {
+             let Some(d) = state.queue.pop_front() else {
+                 break;
+             };
++            if d.arrived > 0 {
++                crate::pubprobe::rec("pop", crate::pubprobe::now() - d.arrived);
++            }
+             let len = d.data.len().min(buf.len());
+             buf[..len].copy_from_slice(&d.data[..len]);
+             *meta = RecvMeta::default();
+diff --git a/quinn/src/send_stream.rs b/quinn/src/send_stream.rs
+index c133d0dd..3f8e322b 100644
+--- a/quinn/src/send_stream.rs
++++ b/quinn/src/send_stream.rs
+@@ -207,6 +207,7 @@ impl SendStream {
+     /// called. This error is harmless and serves only to indicate that the caller may have
+     /// incorrect assumptions about the stream's state.
+     pub fn finish(&mut self) -> Result<(), ClosedStream> {
++        crate::pubprobe::count(4);
+         let mut conn = self.conn.state.lock("finish");
+         match conn.inner.send_stream(self.stream).finish() {
+             Ok(()) => {
+-- 
+2.43.0
+

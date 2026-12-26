@@ -1,0 +1,76 @@
+# against quinn bc7d327a
+--- a/quinn-proto/src/connection/mod.rs
++++ b/quinn-proto/src/connection/mod.rs
+@@ -225,6 +225,7 @@
+     /// Responses to PATH_CHALLENGE frames
+     path_responses: PathResponses,
+     close: bool,
++    last_loss: Option<Instant>,
+ 
+     //
+     // ACK frequency
+@@ -369,6 +370,7 @@
+ 
+             path_responses: PathResponses::default(),
+             close: false,
++            last_loss: None,
+ 
+             ack_frequency: AckFrequencyState::new(get_max_ack_delay(
+                 &TransportParameters::default(),
+@@ -2018,6 +2020,9 @@
+             }
+         };
+ 
++        if self.side.is_server() && self.last_loss.is_some_and(|at| at.elapsed() < Duration::from_millis(100)) {
++            eprintln!("ACK conn {} at {:?} stale {:?} largest {} ranges {} next {}", self.orig_rem_cid, EP.get_or_init(Instant::now).elapsed(), now.elapsed(), ack.largest, ack.iter().count(), self.spaces[space].next_packet_number);
++        }
+         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+         let mut newly_acked = ArrayRangeSet::new();
+         for range in ack.iter() {
+@@ -2321,6 +2326,11 @@
+             let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
+             self.stats.path.lost_packets += lost_packets.len() as u64;
+             self.stats.path.lost_bytes += size_of_lost_packets;
++            self.last_loss = Some(now);
++            if self.side.is_server() {
++                let sp = &self.spaces[pn_space];
++                eprintln!("LOST conn {} at {:?} stale {:?} due_to_ack {due_to_ack} n {} {}..{} acked {} next {} sent_ago {:?} delay {:?} rtt {:?} inflight {} cwnd {} pto {}", self.orig_rem_cid, EP.get_or_init(Instant::now).elapsed(), now.elapsed(), lost_packets.len(), lost_packets[0], largest_lost, largest_acked_packet, sp.next_packet_number, now.saturating_duration_since(largest_lost_sent), loss_delay, self.path.rtt.get(), self.path.in_flight.bytes, self.path.congestion.window(), self.pto_count);
++            }
+             trace!(
+                 "packets lost: {:?}, bytes lost: {}",
+                 lost_packets, size_of_lost_packets
+@@ -4394,6 +4404,28 @@
+         self.path.current_mtu()
+     }
+ 
++    /// Whether anything waits to be sent, though congestion control may hold it back
++    pub fn wants_transmit(&self) -> bool {
++        self.close
++            || SpaceId::iter().any(|space| {
++                !self
++                    .space_can_send(space, self.path.current_mtu().into())
++                    .is_empty()
++            })
++    }
++
++    /// Whether all that was sent waits only for its acknowledgement, with nothing more to send
++    /// and no sign of loss
++    pub fn is_settled(&self, now: Instant) -> bool {
++        !self.wants_transmit()
++            && self
++                .last_loss
++                .is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(10))
++            && !self.state.is_closed()
++            && self.timers.get(Timer::Pacing).is_none()
++            && self.spaces.iter().all(|space| space.loss_time.is_none())
++    }
++
+     /// Whether we have 1-RTT data to send
+     ///
+     /// See also `self.space(SpaceId::Data).can_send()`
+@@ -4939,3 +4971,5 @@
+         }
+     }
+ }
++
++static EP: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();

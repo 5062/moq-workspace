@@ -1,0 +1,198 @@
+From 1bdf5649d679584bb959de656a0e131372fee683 Mon Sep 17 00:00:00 2001
+From: 5062 <33339659+5062@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:06:43 +0000
+Subject: [PATCH 1/2] probe: time each step of a fan-out copy (throwaway)
+
+---
+ quinn-proto/src/connection/mod.rs            |  5 ++++
+ quinn-proto/src/connection/packet_builder.rs |  2 ++
+ quinn-proto/src/lib.rs                       |  1 +
+ quinn-proto/src/probe.rs                     | 30 ++++++++++++++++++++
+ quinn/src/connection.rs                      |  5 ++++
+ quinn/src/mutex.rs                           |  4 +++
+ quinn/src/send_stream.rs                     | 10 +++++++
+ 7 files changed, 57 insertions(+)
+ create mode 100644 quinn-proto/src/probe.rs
+
+diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.rs
+index f09c9247..90d1ac95 100644
+--- a/quinn-proto/src/connection/mod.rs
++++ b/quinn-proto/src/connection/mod.rs
+@@ -785,6 +785,7 @@ impl Connection {
+             && self.streams.has_unsent(id)
+         {
+             let start = buf.len();
++            let mark = crate::probe::now();
+             let Some(mut builder) = PacketBuilder::new(
+                 now,
+                 SpaceId::Data,
+@@ -801,10 +802,12 @@ impl Connection {
+             // Read after `PacketBuilder::new`, which can start a key update
+             let key_phase = self.key_phase;
+             let header_len = builder.partial_encode.header_len;
++            let mark = crate::probe::add(2, mark);
+             let meta = self
+                 .streams
+                 .write_offload_frame(id, buf, builder.max_size)
+                 .expect("the stream has unsent data");
++            let mark = crate::probe::add(3, mark);
+             self.stats.frame_tx.stream += 1;
+             let mut sent = SentFrames::default();
+             sent.stream_frames.push(meta);
+@@ -820,7 +823,9 @@ impl Connection {
+                 number,
+                 key_phase,
+             });
++            crate::probe::add(4, mark);
+         }
++        crate::probe::packets(packets.len());
+         packets
+     }
+ 
+diff --git a/quinn-proto/src/connection/packet_builder.rs b/quinn-proto/src/connection/packet_builder.rs
+index 4dc3516c..d98ed2c9 100644
+--- a/quinn-proto/src/connection/packet_builder.rs
++++ b/quinn-proto/src/connection/packet_builder.rs
+@@ -323,11 +323,13 @@ impl PacketBuilder {
+         if self.seal {
+             let trace_encrypt = trace.phase(quic_trace::PacketPhase::PacketEncrypt);
+             let packet_buf = &mut buffer[encode_start..];
++            let mark = crate::probe::now();
+             self.partial_encode.finish(
+                 packet_buf,
+                 header_crypto,
+                 Some((self.exact_number, packet_crypto)),
+             );
++            crate::probe::seal(mark);
+             trace_encrypt.finish(quic_trace::PacketOutcome::Success);
+         }
+         // The packet's lifecycle ends when the send carrying it returns, so it waits in
+diff --git a/quinn-proto/src/lib.rs b/quinn-proto/src/lib.rs
+index 89a87a43..8546d1da 100644
+--- a/quinn-proto/src/lib.rs
++++ b/quinn-proto/src/lib.rs
+@@ -26,6 +26,7 @@ use std::{
+     ops,
+ };
+ 
++pub mod probe;
+ mod cid_queue;
+ pub mod coding;
+ mod constant_time;
+diff --git a/quinn-proto/src/probe.rs b/quinn-proto/src/probe.rs
+new file mode 100644
+index 00000000..90212df3
+--- /dev/null
++++ b/quinn-proto/src/probe.rs
+@@ -0,0 +1,30 @@
++//! Throwaway: where a fan-out copy's time goes, per thread. Not for merging.
++#![allow(missing_docs, unreachable_pub)]
++use std::cell::RefCell;
++use std::time::Instant;
++pub const NAMES: [&str; 9] = ["lock", "stream_write", "reserve", "frame_copy", "track", "seal", "send", "tail", "total"];
++pub const COPIES: u32 = 10_000;
++#[derive(Default)]
++pub struct Probe { pub ns: [u64; 9], pub packets: u64, pub copies: u32, pub wakes: u32, pub contended: u32, pub waits: Vec<u32>, pub totals: Vec<u32> }
++thread_local!(static P: RefCell<Probe> = RefCell::new(Probe::default()));
++pub fn now() -> Instant { Instant::now() }
++pub fn add(i: usize, from: Instant) -> Instant { let t = Instant::now(); P.with_borrow_mut(|p| p.ns[i] = p.ns[i].wrapping_add((t - from).as_nanos() as u64)); t }
++pub fn seal(from: Instant) { let d = from.elapsed().as_nanos() as u64; P.with_borrow_mut(|p| { p.ns[5] += d; p.ns[4] = p.ns[4].wrapping_sub(d); }) }
++pub fn packets(n: usize) { P.with_borrow_mut(|p| p.packets += n as u64) }
++pub fn wake() { P.with_borrow_mut(|p| p.wakes += 1) }
++pub fn copy(wait: u64, contended: bool, start: Instant) {
++    let total = start.elapsed().as_nanos() as u64;
++    P.with_borrow_mut(|p| {
++        p.ns[8] += total; p.copies += 1; p.contended += u32::from(contended); p.waits.push(wait as u32); p.totals.push(total as u32);
++        if p.copies == COPIES {
++            p.waits.sort_unstable(); p.totals.sort_unstable();
++            let q = |v: &Vec<u32>, q: f64| v[((v.len() - 1) as f64 * q) as usize] as f64 / 1e3;
++            let c = p.copies as f64;
++            let parts: Vec<String> = NAMES.iter().zip(p.ns).map(|(n, v)| format!("{n}={:.2}", v as i64 as f64 / c / 1e3)).collect();
++            eprintln!("PROBE {} packets={:.2} wakes={:.3} contended={:.4} us: {} | wait p50={:.2} p99={:.2} p99.9={:.2} max={:.1} | total p50={:.2} p99={:.2} max={:.1}",
++                std::thread::current().name().unwrap_or("?"), p.packets as f64 / c, p.wakes as f64 / c, p.contended as f64 / c, parts.join(" "),
++                q(&p.waits, 0.5), q(&p.waits, 0.99), q(&p.waits, 0.999), q(&p.waits, 1.0), q(&p.totals, 0.5), q(&p.totals, 0.99), q(&p.totals, 1.0));
++            *p = Probe::default();
++        }
++    })
++}
+diff --git a/quinn/src/connection.rs b/quinn/src/connection.rs
+index 5519a9fb..45a57c83 100644
+--- a/quinn/src/connection.rs
++++ b/quinn/src/connection.rs
+@@ -1155,6 +1155,7 @@ impl State {
+         BUFFER.with_borrow_mut(|buf| {
+             buf.clear();
+             let datagrams = self.inner.offload_build(now, id, buf);
++            let mark = proto::probe::now();
+             let trace = self.inner.take_quic_trace_pending();
+             let (max, ecn) = (
+                 self.socket
+@@ -1195,7 +1196,9 @@ impl State {
+                     ok
+                 });
+             end_quic_trace_send(trace, sent, ok);
++            proto::probe::add(6, mark);
+         });
++        let mark = proto::probe::now();
+         // The driver arms the loss-detection timer and sends what the congestion window left;
+         // waking it per call would cost the thread switch this path exists to avoid
+         let deadline = self.timer_deadline;
+@@ -1205,8 +1208,10 @@ impl State {
+                 .poll_timeout()
+                 .is_some_and(|t| deadline.is_none_or(|d| t < d))
+         {
++            proto::probe::wake();
+             self.wake();
+         }
++        proto::probe::add(7, mark);
+     }
+ 
+     fn forward_endpoint_events(&mut self) {
+diff --git a/quinn/src/mutex.rs b/quinn/src/mutex.rs
+index bdefd725..157dfc9a 100644
+--- a/quinn/src/mutex.rs
++++ b/quinn/src/mutex.rs
+@@ -130,6 +130,10 @@ mod non_tracking {
+             }
+         }
+ 
++        pub(crate) fn is_locked(&self) -> bool {
++            matches!(self.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock))
++        }
++
+         /// Acquires the lock for a certain purpose
+         ///
+         /// The purpose will be recorded in the list of last lock owners
+diff --git a/quinn/src/send_stream.rs b/quinn/src/send_stream.rs
+index c133d0dd..a579a759 100644
+--- a/quinn/src/send_stream.rs
++++ b/quinn/src/send_stream.rs
+@@ -145,7 +145,14 @@ impl SendStream {
+     /// writes nothing and returns a zero [`Written`].
+     pub fn write_chunks_now(&mut self, bufs: &mut [Bytes]) -> Result<Written, WriteError> {
+         use proto::WriteError::*;
++        if bufs.is_empty() {
++            return Ok(Written::default());
++        }
++        let start = proto::probe::now();
++        let contended = self.conn.state.is_locked();
+         let mut conn = self.conn.state.lock("SendStream::write_chunks_now");
++        let mark = proto::probe::add(0, start);
++        let wait = (mark - start).as_nanos() as u64;
+         if self.is_0rtt {
+             conn.check_0rtt()
+                 .map_err(|()| WriteError::ZeroRttRejected)?;
+@@ -159,7 +166,10 @@ impl SendStream {
+             Err(Stopped(error_code)) => return Err(WriteError::Stopped(error_code)),
+             Err(ClosedStream) => return Err(WriteError::ClosedStream),
+         };
++        proto::probe::add(1, mark);
+         conn.send_now(self.stream);
++        drop(conn);
++        proto::probe::copy(wait, contended, start);
+         Ok(written)
+     }
+ 
+-- 
+2.43.0
+

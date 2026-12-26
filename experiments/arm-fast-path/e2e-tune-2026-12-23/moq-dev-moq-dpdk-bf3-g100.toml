@@ -1,0 +1,38 @@
+# moq-dev-moq-dpdk-bf3 with the fan-out pool: at the live edge a group stream is
+# parked with its group, and threads pinned to their own Arm cores write each
+# completed frame to it, building and sending its packets on their own transmit
+# queues (docs/proposals/2026-12-21-arm-fast-path-fanout.md, Stage 2). Everything
+# else, catch-up included, stays on the tokio workers. See that profile for the
+# relay host setup, which this one shares.
+#
+# - `MOQ_FANOUT_CORES`: the fast cores, one pool thread pinned to each, so their
+#   number is the pool's size. Keep them off the poller's core (`-l` in
+#   `QUINN_DPDK_EAL`). The tokio workers are not pinned and may share them.
+# - `QUINN_DPDK_TX_QUEUES`: one transmit queue per sending thread, so none share
+#   a queue's lock: the tokio workers, the pool, and the poller's ARP replies.
+checkout = "relays/moq-dev-moq"
+# Relay host setup, once, on the DPU (its checkout is /home/USER/moq-workspace):
+#   mkdir -m 700 ~/moq-caps && cp /usr/bin/setpriv ~/moq-caps/
+#   sudo setcap cap_net_raw,cap_net_admin,cap_ipc_lock,cap_sys_rawio+p ~/moq-caps/setpriv
+relay_bin = "/home/USER/moq-caps/setpriv"
+relay_args = [
+  "--inh-caps", "+net_raw,+net_admin,+ipc_lock,+sys_rawio",
+  "--ambient-caps", "+net_raw,+net_admin,+ipc_lock,+sys_rawio",
+  "--", "/home/USER/moq-workspace/relays/moq-dev-moq/target/dpdk/release/moq-relay-gather",
+  "--server-bind", "[::]:{port}",
+  "--server-backend", "quinn",
+  "--server-version", "{protocol}",
+  "--tls-generate", "localhost",
+  "--auth-public", "",
+]
+# The relay reads its qlog directory from a flag rather than `QLOGDIR`.
+relay_qlog_args = ["--server-quic-qlog", "{qlog}"]
+# Run in the relay's checkout on a remote relay host before each run. It builds
+# through the workspace recipe, against the pinned toolkit and forks, and sets
+# NIX_CONFIG so a host whose Nix leaves flakes off still builds.
+relay_build = "cd \"$(git rev-parse --show-superproject-working-tree)\" && NIX_CONFIG='extra-experimental-features = nix-command flakes' nix develop --command just build-moq-dev-moq-dpdk"
+relay_graceful_stop = false
+transport_profile = "quinn"
+# RUST_LOG drops the per-connection log span, which costs about 4% of relay CPU.
+relay_env = { QUINN_RECEIVE_GATHER_US = "100", QUINN_DPDK_EAL = "-l 15 -a auxiliary:mlx5_core.sf.2 --in-memory", QUINN_DPDK_ADDR = "10.200.0.3", TOKIO_WORKER_THREADS = "8", RUST_LOG = "info,moq_relay::connection=warn", MOQ_FANOUT_CORES = "7,8,9,10,11,12,13,14", QUINN_DPDK_TX_QUEUES = "17" }
+relay_url = "https://10.200.0.3:{port}"

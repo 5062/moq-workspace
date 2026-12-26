@@ -1,0 +1,197 @@
+From 3533853c9a12c5ecddd010fb5eab5b8c70e87e5c Mon Sep 17 00:00:00 2001
+From: 5062 <33339659+5062@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:55:14 +0000
+Subject: [PATCH] probe: time each keyframe copy (throwaway)
+
+---
+ quinn-proto/src/connection/mod.rs |  4 +--
+ quinn/src/connection.rs           | 25 ++++++++++++++-
+ quinn/src/kfprobe.rs              | 53 +++++++++++++++++++++++++++++++
+ quinn/src/lib.rs                  |  1 +
+ quinn/src/send_stream.rs          |  9 ++++++
+ 5 files changed, 89 insertions(+), 3 deletions(-)
+ create mode 100644 quinn/src/kfprobe.rs
+
+diff --git a/quinn-proto/src/connection/mod.rs b/quinn-proto/src/connection/mod.rs
+index f09c9247..306014d1 100644
+--- a/quinn-proto/src/connection/mod.rs
++++ b/quinn-proto/src/connection/mod.rs
+@@ -4258,8 +4258,8 @@ impl Connection {
+ 
+     /// The number of bytes of packets containing retransmittable frames that have not been
+     /// acknowledged or declared lost.
+-    #[cfg(test)]
+-    pub(crate) fn bytes_in_flight(&self) -> u64 {
++    /// Throwaway probe
++    pub fn bytes_in_flight(&self) -> u64 {
+         self.path.in_flight.bytes
+     }
+ 
+diff --git a/quinn/src/connection.rs b/quinn/src/connection.rs
+index 5519a9fb..68979d87 100644
+--- a/quinn/src/connection.rs
++++ b/quinn/src/connection.rs
+@@ -267,7 +267,9 @@ impl Future for ConnectionDriver {
+             conn.terminate(e, &self.conn.shared);
+             return Poll::Ready(Ok(()));
+         }
+-        let mut keep_going = conn.drive_transmit(cx).inspect_err(|_| {
++        let driven = conn.drive_transmit(cx);
++        conn.kf_check(false);
++        let mut keep_going = driven.inspect_err(|_| {
+             // Transmit failed, so close the connection and clean state before returning the error.
+             if !conn.inner.is_closed() {
+                 conn.implicit_close(&self.conn.shared);
+@@ -945,6 +947,7 @@ impl ConnectionRef {
+                 runtime,
+                 send_buffer: Vec::new(),
+                 buffered_transmit: None,
++                kf: None,
+             }),
+             shared: Shared::default(),
+             quic_trace_connection_id,
+@@ -1061,9 +1064,25 @@ pub(crate) struct State {
+     /// We buffer a transmit when the underlying I/O would block, with the traced packets it
+     /// carries, which end when a send finally accepts it
+     buffered_transmit: Option<(proto::Transmit, quic_trace::PendingSend)>,
++    pub(crate) kf: Option<(StreamId, crate::kfprobe::Kf)>,
+ }
+ 
+ impl State {
++    /// Throwaway: end the keyframe's record once all of it was sent once.
++    fn kf_check(&mut self, pool: bool) {
++        let Some((id, kf)) = &mut self.kf else { return };
++        let now = crate::kfprobe::now();
++        if pool {
++            kf.returned = now;
++        } else {
++            kf.rounds += 1;
++        }
++        if !self.inner.has_unsent(*id) {
++            kf.done = now;
++            crate::kfprobe::push(self.kf.take().unwrap().1);
++        }
++    }
++
+     fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
+         let now = self.runtime.now();
+         let mut transmits = 0;
+@@ -1156,6 +1175,9 @@ impl State {
+             buf.clear();
+             let datagrams = self.inner.offload_build(now, id, buf);
+             let trace = self.inner.take_quic_trace_pending();
++            if let Some((_, kf)) = &mut self.kf {
++                kf.sent = buf.len() as u64;
++            }
+             let (max, ecn) = (
+                 self.socket
+                     .max_transmit_segments()
+@@ -1196,6 +1218,7 @@ impl State {
+                 });
+             end_quic_trace_send(trace, sent, ok);
+         });
++        self.kf_check(true);
+         // The driver arms the loss-detection timer and sends what the congestion window left;
+         // waking it per call would cost the thread switch this path exists to avoid
+         let deadline = self.timer_deadline;
+diff --git a/quinn/src/kfprobe.rs b/quinn/src/kfprobe.rs
+new file mode 100644
+index 00000000..9a9266b1
+--- /dev/null
++++ b/quinn/src/kfprobe.rs
+@@ -0,0 +1,53 @@
++//! Throwaway: what each keyframe copy waits for. Not for merging.
++use std::sync::{Mutex, Once, OnceLock};
++use std::time::{Duration, Instant};
++
++/// One keyframe copy; times are nanoseconds since the first one's start.
++#[derive(Debug, Default)]
++pub(crate) struct Kf {
++    thread: String,
++    start: u64,
++    pub(crate) locked: u64,
++    pub(crate) returned: u64,
++    pub(crate) done: u64,
++    size: u64,
++    pub(crate) taken: u64,
++    pub(crate) sent: u64,
++    pub(crate) window: u64,
++    pub(crate) in_flight: u64,
++    pub(crate) rtt: u64,
++    pub(crate) rounds: u64,
++}
++
++static RECORDS: Mutex<Vec<Kf>> = Mutex::new(Vec::new());
++
++pub(crate) fn now() -> u64 {
++    static EPOCH: OnceLock<Instant> = OnceLock::new();
++    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
++}
++
++pub(crate) fn start(bufs: &[bytes::Bytes]) -> Option<Kf> {
++    let size = bufs.iter().map(|b| b.len() as u64).sum();
++    (size > 50_000).then(|| Kf {
++        thread: std::thread::current().name().unwrap_or("?").rsplit('-').next().unwrap().into(),
++        start: now(),
++        size,
++        ..Kf::default()
++    })
++}
++
++pub(crate) fn push(kf: Kf) {
++    static WRITER: Once = Once::new();
++    WRITER.call_once(|| {
++        std::thread::spawn(|| loop {
++            std::thread::sleep(Duration::from_millis(900));
++            let mut out = String::new();
++            for k in std::mem::take(&mut *RECORDS.lock().unwrap()) {
++                use std::fmt::Write;
++                let _ = writeln!(out, "KF {} {} {} {} {} {} {} {} {} {} {} {}", k.thread, k.start, k.locked, k.returned, k.done, k.size, k.taken, k.sent, k.window, k.in_flight, k.rtt, k.rounds);
++            }
++            eprint!("{out}");
++        });
++    });
++    RECORDS.lock().unwrap().push(kf);
++}
+diff --git a/quinn/src/lib.rs b/quinn/src/lib.rs
+index f403ac48..479b716b 100644
+--- a/quinn/src/lib.rs
++++ b/quinn/src/lib.rs
+@@ -44,6 +44,7 @@
+ use std::sync::Arc;
+ 
+ mod connection;
++mod kfprobe;
+ mod endpoint;
+ mod incoming;
+ mod mutex;
+diff --git a/quinn/src/send_stream.rs b/quinn/src/send_stream.rs
+index c133d0dd..f0d7ed09 100644
+--- a/quinn/src/send_stream.rs
++++ b/quinn/src/send_stream.rs
+@@ -145,6 +145,7 @@ impl SendStream {
+     /// writes nothing and returns a zero [`Written`].
+     pub fn write_chunks_now(&mut self, bufs: &mut [Bytes]) -> Result<Written, WriteError> {
+         use proto::WriteError::*;
++        let probe = crate::kfprobe::start(bufs);
+         let mut conn = self.conn.state.lock("SendStream::write_chunks_now");
+         if self.is_0rtt {
+             conn.check_0rtt()
+@@ -159,6 +160,14 @@ impl SendStream {
+             Err(Stopped(error_code)) => return Err(WriteError::Stopped(error_code)),
+             Err(ClosedStream) => return Err(WriteError::ClosedStream),
+         };
++        if let Some(mut kf) = probe {
++            kf.locked = crate::kfprobe::now();
++            kf.taken = written.bytes as u64;
++            kf.window = conn.inner.congestion_state().window();
++            kf.in_flight = conn.inner.bytes_in_flight();
++            kf.rtt = conn.inner.rtt().as_nanos() as u64;
++            conn.kf = Some((self.stream, kf));
++        }
+         conn.send_now(self.stream);
+         Ok(written)
+     }
+-- 
+2.43.0
+
