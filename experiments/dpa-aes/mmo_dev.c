@@ -26,16 +26,6 @@ __dpa_rpc__ uint64_t mmo_post(uint64_t qpn, uint64_t ring, uint64_t staged)
 	return 0;
 }
 
-/* One 64-byte send request: control, Ethernet and two data segments, big-endian. */
-struct send_wqe {
-	uint32_t opcode, sq_ds, flags, rsvd0;
-	uint32_t rsvd1, cs_flags, rsvd2, inline_hdr;
-	struct {
-		uint32_t bcount, lkey;
-		uint64_t addr;
-	} seg[2];
-};
-
 /* Takes the completions from index *ci of the queue on and tells the hardware. Returns how
  * many requests are complete, given that next were before: a completion names its request
  * (16 bits of its number) and covers every one before it, so a batch needs only one. A
@@ -57,26 +47,14 @@ static inline uint64_t reap(struct bench_thread *t, const uint8_t *cq, uint64_t 
 	return next;
 }
 
-/* quic: what the Arm side left in request number seq's slot. */
-static inline const volatile struct quic_desc *desc(flexio_uintptr_t side, uint64_t seq)
-{
-	return (const volatile struct quic_desc *)(side + (seq & (DEPTH - 1)) * SLOT + DESC);
-}
-
-/* The 16-byte packet header, which is the AAD, of request number seq. */
-static inline void header(uint64_t quic, uint64_t salt, flexio_uintptr_t side, uint64_t seq, uint64_t h[2])
-{
-	const volatile struct quic_desc *d = desc(side, seq);
-	h[0] = quic ? d->hdr[0] : seq;
-	h[1] = quic ? d->hdr[1] | (uint64_t)cpu_to_be32((uint32_t)d->pn) << 32 : salt;
-}
-
 /* mmo_bench: one pinned thread per queue pair. Each activation seals p->total
- * packets, at most p->in_flight outstanding, and polls for completions. A quic
- * thread instead seals what the Arm side hands over, for as long as it is let.
+ * packets, at most p->in_flight outstanding, and polls for completions. An armed
+ * thread instead fires the packets the Arm side has made ready, for as long as it is let:
+ * it posts their seals and their sends and touches nothing else of them.
  * The engine overwrites a request's side record, so the thread writes all of it
- * (IV, tag and AAD sizes) for every request, through a window onto Arm memory.
- * With p->send a sealed packet then gets header protection and is sent: the frame
+ * (IV, tag and AAD sizes) for every request, through a window onto Arm memory; for an
+ * armed one the Arm side has.
+ * With p->send a sealed packet then gets header protection, unless armed, and is sent: the frame
  * header from DPA memory, ciphertext and tag straight from the engine's output. */
 __dpa_global__ void mmo_bench(uint64_t arg)
 {
@@ -86,7 +64,7 @@ __dpa_global__ void mmo_bench(uint64_t arg)
 	struct send_wqe *sq = (struct send_wqe *)t->sq_ring;
 	const uint32_t *keys = (const uint32_t *)p->keys, *gather = (const uint32_t *)t->gather;
 	const uint32_t *te = (const uint32_t *)p->aes, *hp_keys = (const uint32_t *)p->hp_keys;
-	const uint64_t quic = t->quic, salt = t->salt; /* locals: the loop's stores could alias *t */
+	const uint64_t armed = t->armed, salt = t->salt; /* locals: the loop's stores could alias *t */
 	const uint64_t sizes = cpu_to_be32(TAG) | (uint64_t)cpu_to_be32(AAD) << 32; /* record bytes 24-31 */
 	volatile uint64_t *rec = 0;
 	flexio_uintptr_t side;
@@ -102,11 +80,13 @@ __dpa_global__ void mmo_bench(uint64_t arg)
 	flexio_dev_window_config(FLEXIO_DEV_WINDOW_ENTITY_0, (uint16_t)p->window_id, (uint32_t)p->window_mkey);
 	flexio_dev_window_ptr_acquire(FLEXIO_DEV_WINDOW_ENTITY_0, t->slots, &side);
 	const volatile uint64_t *feed = (const volatile uint64_t *)(side + FEED);
-	uint64_t c0 = __dpa_thread_cycles(), now = c0, total = p->total, stop = !quic, head = 0;
+	uint64_t c0 = __dpa_thread_cycles(), now = c0, total = p->total, stop = !armed, head = 0;
+	const volatile struct row *rows = (const volatile struct row *)(side + ROWS);
+	uint16_t plain[DEPTH]; /* of the packet in each slot */
 	while ((done < total || !stop) && now - c0 < p->budget) {
 		uint64_t start = now, before = posted + sealed + done, first = posted;
 
-		if (quic) {
+		if (armed) {
 			__dpa_thread_window_read_inv();
 			stop = feed[1]; /* before the tail: its last move comes before the stop */
 			total = feed[0] - t->pi;
@@ -118,43 +98,32 @@ __dpa_global__ void mmo_bench(uint64_t arg)
 			done = sealed;
 		else if (sent < sealed) {
 			struct send_wqe *w = 0;
-			__dpa_thread_window_read_inv(); /* the ciphertext is new */
+			if (!armed)
+				__dpa_thread_window_read_inv(); /* the ciphertext is new */
 			for (; sent < sealed; sent++) {
 				uint64_t seq = t->pi + sent, slot = seq & (DEPTH - 1), spi = t->spi + sent;
 				uint64_t *h = (uint64_t *)(t->hdrs + slot * HDR + HDR - AAD);
 				w = &sq[spi & (DEPTH - 1)];
-				uint8_t mask[16];
-				/* Header protection: the sample is the first 16 ciphertext bytes. */
-				aes128_block(te, (const uint8_t *)(te + 256),
-					     hp_keys + AES_RK_WORDS * (quic ? desc(side, seq)->hp : hp_key),
-					     (const uint8_t *)(side + slot * SLOT + out + AAD), mask);
-				if (++hp_key == p->nkeys)
-					hp_key = 0;
-				header(quic, salt, side, seq, h); /* the AAD this thread wrote for the seal */
-				uint32_t plain = BENCH_PLAIN;
-				if (quic) { /* to this copy's subscriber: h[-6] is where the 6 B before the frame start */
-					const volatile struct quic_desc *d = desc(side, seq);
-					uint64_t to = d->to;
-					plain = quic_plain(d->frame);
-					const uint64_t udp = 8 + AAD + plain + TAG, ip = 20 + udp; /* lengths, big-endian below */
-					h[-6] = to << 48;                                        /* destination MAC, 2 B */
-					h[-5] = (h[-5] & 0xffffffff00000000) | (uint32_t)(to >> 16); /* and 4 B; source MAC */
-					h[-4] = (h[-4] & 0xffffffffffff) | (ip >> 8 | (ip & 0xff) << 8) << 48; /* IPv4 total length */
-					h[-2] = (h[-2] & 0xffffffff) | (uint64_t)d->ip << 32;     /* source, destination address */
-					h[-1] = (h[-1] & ~0xffffffff0000ull) | to >> 48 << 16 |   /* UDP: destination port, */
-						(udp >> 8 | (udp & 0xff) << 8) << 32;             /* length */
+				if (!armed) {
+					uint8_t mask[16];
+					/* Header protection: the sample is the first 16 ciphertext bytes. */
+					aes128_block(te, (const uint8_t *)(te + 256), hp_keys + AES_RK_WORDS * hp_key,
+						     (const uint8_t *)(side + slot * SLOT + out + AAD), mask);
+					if (++hp_key == p->nkeys)
+						hp_key = 0;
+					h[0] = seq ^ (mask[0] & 0x1f); /* the AAD this thread wrote for the seal */
+					h[1] = salt ^ (uint64_t)(mask[1] | mask[2] << 8 | mask[3] << 16 | (uint32_t)mask[4] << 24) << 32;
 				}
-				h[0] ^= mask[0] & 0x1f;
-				h[1] ^= (uint64_t)(mask[1] | mask[2] << 8 | mask[3] << 16 | (uint32_t)mask[4] << 24) << 32;
 				w->opcode = cpu_to_be32((uint32_t)(spi & 0xffff) << 8 | 0x0a); /* send */
 				w->sq_ds = cpu_to_be32((uint32_t)t->sqn << 8 | 4);
 				w->flags = ce;
 				w->rsvd0 = w->rsvd1 = w->rsvd2 = w->inline_hdr = 0;
 				w->cs_flags = cpu_to_be32(0xc0000000); /* the NIC fills the IPv4 and UDP checksums */
 				w->seg[0].bcount = cpu_to_be32(FRAME_HDR);
-				w->seg[0].lkey = (uint32_t)p->hdr_lkey;
-				w->seg[0].addr = cpu_to_be64(t->hdrs + slot * HDR + HDR - FRAME_HDR);
-				w->seg[1].bcount = cpu_to_be32(plain + TAG);
+				w->seg[0].lkey = armed ? (uint32_t)t->lkey : (uint32_t)p->hdr_lkey;
+				w->seg[0].addr = cpu_to_be64(armed ? t->slots + slot * SLOT + WIRE
+								    : t->hdrs + slot * HDR + HDR - FRAME_HDR);
+				w->seg[1].bcount = cpu_to_be32((armed ? plain[slot] : BENCH_PLAIN) + TAG);
 				w->seg[1].lkey = (uint32_t)t->lkey;
 				w->seg[1].addr = cpu_to_be64(t->slots + slot * SLOT + out + AAD);
 			}
@@ -164,7 +133,7 @@ __dpa_global__ void mmo_bench(uint64_t arg)
 		}
 		if (p->send)
 			done = reap(t, (const uint8_t *)t->sq_cq_ring, t->sq_cq_dbr, &sq_cqi, t->spi + done, 1) - t->spi;
-		if (quic && done != head) { /* the Arm side may reuse these slots */
+		if (armed && done != head) { /* the Arm side may reuse these slots */
 			*(volatile uint64_t *)(side + HEAD) = t->pi + (head = done);
 			__dpa_thread_window_writeback();
 		}
@@ -173,31 +142,27 @@ __dpa_global__ void mmo_bench(uint64_t arg)
 		for (; posted < total && posted - done < p->in_flight; posted++, pi++) {
 			uint64_t slot = pi & (DEPTH - 1), buf = t->slots + slot * SLOT;
 			w = &ring[slot];
-			rec = (uint64_t *)(side + slot * SLOT);
-			const volatile struct quic_desc *d = desc(side, pi);
-			rec[0] = 0, rec[1] = quic ? (uint64_t)d->iv4 << 32 : salt;
-			/* last 8 IV bytes; QUIC's nonce is the IV with the packet number XORed into its end */
-			rec[2] = quic ? d->iv8 ^ cpu_to_be64(d->pn) : pi;
-			rec[3] = sizes;
-			if (p->layout == GATHER) { /* this copy's 16-byte AAD: its packet header */
-				uint64_t h[2];
-				header(quic, salt, side, pi, h);
-				rec[OPAQUE / 8] = h[0], rec[OPAQUE / 8 + 1] = h[1];
-				if (quic)
-					rec[OPAQUE / 8 + 2] = d->frame;
+			if (armed)
+				plain[slot] = rows[slot].plain;
+			else {
+				rec = (uint64_t *)(side + slot * SLOT);
+				rec[0] = 0, rec[1] = salt;
+				rec[2] = pi; /* last 8 IV bytes */
+				rec[3] = sizes;
+				if (p->layout == GATHER) /* this copy's 16-byte AAD */
+					rec[OPAQUE / 8] = pi, rec[OPAQUE / 8 + 1] = salt;
 			}
 			w->opcode = cpu_to_be32(0x2f | 0x6 << 24 | (uint32_t)(pi & 0xffff) << 8);
 			w->sq_ds = cpu_to_be32((uint32_t)t->qpn << 8 | 4);
 			w->flags = ce;
 			w->ctrl1 = cpu_to_be32(3 << 24); /* AES-GCM, encrypt */
-			w->ctrl2 = quic ? d->key : keys[key];
+			w->ctrl2 = armed ? rows[slot].key : keys[key];
 			w->opaque_lkey = w->dst.lkey = (uint32_t)t->lkey;
-			w->src.lkey = p->layout == GATHER ? gather[quic ? slot * DEPTH + d->at : slot] : (uint32_t)t->lkey;
+			w->src.lkey = armed ? rows[slot].src : p->layout == GATHER ? gather[slot] : (uint32_t)t->lkey;
 			w->opaque_addr = cpu_to_be64(buf);
-			/* quic: its own length, and its own data frame, by the slot's key for that frame */
-			const uint32_t plain = quic ? quic_plain(d->frame) : BENCH_PLAIN;
-			w->src.bcount = cpu_to_be32(AAD + plain);
-			w->dst.bcount = cpu_to_be32(AAD + plain + TAG);
+			const uint32_t len = armed ? plain[slot] : BENCH_PLAIN;
+			w->src.bcount = cpu_to_be32(AAD + len);
+			w->dst.bcount = cpu_to_be32(AAD + len + TAG);
 			w->src.addr = p->layout == GATHER   ? 0 /* indirect keys start at address 0 */
 				      : p->layout == SHARED ? cpu_to_be64(p->shared + (slot & (p->copies - 1)) * p->stride)
 							    : cpu_to_be64(buf + OPAQUE);
@@ -207,13 +172,15 @@ __dpa_global__ void mmo_bench(uint64_t arg)
 		}
 		if (posted != first) {
 			w->flags = complete;
-			__dpa_thread_window_writeback();
-			/* shortcut: with two or more threads the engine read a record before this
-			 * write reached it about once in 500,000 requests; waiting until the last
-			 * record reads back has not failed. Drop it if the ordering gets documented. */
-			do {
-				__dpa_thread_window_read_inv();
-			} while (rec[3] != sizes);
+			if (!armed) {
+				__dpa_thread_window_writeback();
+				/* shortcut: with two or more threads the engine read a record before this
+				 * write reached it about once in 500,000 requests; waiting until the last
+				 * record reads back has not failed. Drop it if the ordering gets documented. */
+				do {
+					__dpa_thread_window_read_inv();
+				} while (rec[3] != sizes);
+			}
 			__dpa_thread_fence(__DPA_MEMORY, __DPA_W, __DPA_W);
 			flexio_dev_qp_sq_ring_db((uint16_t)pi, (uint32_t)t->qpn);
 		}

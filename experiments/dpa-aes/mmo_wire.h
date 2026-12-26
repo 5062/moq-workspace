@@ -16,11 +16,13 @@ enum {
 	SHARED = 1,   /* one buffer every request reads */
 	GATHER = 2,   /* the slot's own AAD at OPAQUE, then the shared payload, through an indirect key */
 	APART = 3,    /* the slot itself, with the output beside it */
-	/* quic: what the Arm side and a sending thread tell each other while the thread stays up,
-	 * in parts of its slots that no layout uses. One writer per cache line. */
+	/* armed, quic: what the Arm side and a sending thread tell each other while the thread
+	 * stays up, in parts of its slots that the gather layout leaves free. One writer per cache line. */
 	FEED = 3328, /* slot 0: tail (packets handed over so far), then stop; the Arm side writes */
 	HEAD = 3392, /* slot 0: packets sent and completed so far; the thread writes */
-	DESC = 3584, /* every slot: a struct quic_desc for the request in it; the Arm side writes */
+	ROWS = 1024, /* slot 0: a struct row for the request in each slot; the Arm side writes */
+	WIRE = 3584, /* every slot: the finished frame header of the packet in it; the Arm side writes */
+	STREAM_HDR = 17, /* the STREAM frame's header: type, 8 B stream ID, 8 B offset, no length */
 	FRAME_HDR = 58, /* Ethernet | IPv4 | UDP | 16 B packet header, which is the AAD */
 	HDR = 64,       /* DPA memory per frame header; the header is its last FRAME_HDR bytes */
 };
@@ -36,34 +38,34 @@ struct gga_wqe {
 };
 _Static_assert(sizeof(struct gga_wqe) == 64, "one send-queue slot");
 
-/* quic: one packet of a real connection, as the Arm side describes it to the thread. Keys
- * and header come with every packet because a connection's keys change while it lives, and
- * because the next packet may be another connection's copy of the same data: the engine
- * reads AAD and frame header from the slot and the data behind them from the shared frame.
- * Where the packet goes comes with it for the same reason: the thread writes it over the
- * frame header's destination MAC, IPv4 address and UDP port.
+/* One 64-byte send request: control, Ethernet and two data segments, big-endian. */
+struct send_wqe {
+	uint32_t opcode, sq_ds, flags, rsvd0;
+	uint32_t rsvd1, cs_flags, rsvd2, inline_hdr;
+	struct {
+		uint32_t bcount, lkey;
+		uint64_t addr;
+	} seg[2];
+};
+
+/* armed, quic: one packet the Arm side has made ready, as the thread needs it to fire it. All
+ * else is in the packet's slot, where the engine and the NIC read it and the thread does not:
+ *   0       the side record, with the packet's IV
+ *   OPAQUE  the packet header, unprotected, which is the AAD, then the STREAM frame's header
+ *   WIRE    Ethernet | IPv4 | UDP | the packet header, protected
+ * Header protection does not wait for the seal. Its sample is the first 16 bytes of ciphertext
+ * (the packet number has 4 B), and the STREAM_HDR bytes of the frame's header, its stream ID
+ * and offset in 8 B each, cover them. So the mask follows from keys, packet number, stream ID,
+ * offset and FIN, and is right for any data.
  * shortcut: the connection ID must be 11 bytes so the header is the 16 B AAD; make AAD
  * per connection when a peer that picks another length has to be served. */
-struct quic_desc {
-	uint64_t pn;     /* packet number: the stack picks them, with gaps */
-	uint64_t hdr[2]; /* flags | 11 B connection ID | 4 B packet number 0, as two loaded words */
-	uint32_t ip;     /* the subscriber's IPv4 address, as the frame has it */
-	uint32_t iv4;    /* the IV's first 4 bytes */
-	uint64_t iv8;    /* the IV's last 8 bytes, loaded */
-	uint32_t key;    /* ID of the key object to seal under, a big-endian word */
-	uint16_t hp;     /* index of the connection's header-protection key in params.hp_keys */
-	uint16_t at;     /* which of the DEPTH shared data frames follows the frame header */
-	uint64_t frame;  /* the payload's first 8 bytes: STREAM type, stream ID, offset, length */
-	uint64_t to;     /* the subscriber's or its gateway's MAC, then its UDP port, as the frame has them */
+struct row {
+	uint32_t key;   /* ID of the key object to seal under, a big-endian word */
+	uint32_t src;   /* memory key that joins the slot's AAD and frame header to the data, big-endian */
+	uint32_t plain; /* plaintext bytes: frame header and data */
+	uint32_t rsvd;
 };
-_Static_assert(sizeof(struct quic_desc) == 64, "one cache line");
-
-/* quic: a packet's plaintext length. Its STREAM frame says how much data it has, in the
- * 2-byte length that ends the frame header: the last packet of an object can be short. */
-static inline uint32_t quic_plain(uint64_t frame)
-{
-	return 8 + ((uint32_t)(frame >> 48 & 0x3f) << 8 | (uint32_t)(frame >> 56));
-}
+_Static_assert(sizeof(struct row) == 16, "four to a cache line");
 
 /* One mmo_bench run; the Arm side writes it before waking the threads. */
 struct bench_params {
@@ -93,19 +95,19 @@ struct bench_thread {
 	uint64_t slots; /* Arm address of this thread's DEPTH slots */
 	uint64_t lkey;  /* their memory key, big-endian */
 	uint64_t salt;  /* bytes 8-15 of every side record: reserved, then the IV's first 4 bytes */
-	uint64_t gather; /* DPA address of the slots' indirect keys, big-endian words; quic: DEPTH a slot, one a data frame */
+	uint64_t gather; /* DPA address of the slots' indirect keys, big-endian words; armed: the rows have them */
 	uint64_t pi;    /* requests posted on the queue pair so far; all of them completed */
 	uint64_t key;   /* index of the first request's key */
 	uint64_t sq_ring, sq_cq_ring, sq_cq_dbr, sqn;
 	uint64_t hdrs;  /* DPA address of this thread's DEPTH frame headers */
 	uint64_t spi;   /* frames posted on the send queue so far; all of them completed */
 	uint64_t cqi, sq_cqi; /* completions taken from each completion queue so far; the thread's own */
-	/* quic: the thread does not finish after params.total requests. It stays up and takes the
+	/* The thread does not finish after params.total requests. It stays up and takes the
 	 * requests the Arm side hands over by moving the tail at FEED, until told to stop. The one
-	 * in ring slot i is the packet that slot's quic_desc describes.
+	 * in ring slot i is the packet of that slot's row.
 	 * shortcut: the thread spins while it has nothing to send; have an event wake it when an
 	 * idle DPA core costs something. */
-	uint64_t quic;
+	uint64_t armed;
 	/* results */
 	uint64_t cycles, busy, completed, errors, done;
 	uint64_t error_seq, error_cqe; /* first refusal: request number, completion bytes 48-55 */

@@ -1,0 +1,90 @@
+BlueField-3 Arm side (winterfell02, 16 Cortex-A78AE), firmware 32.49.1014, device mlx5_0, card
+otherwise idle; remote clients on winterfell01, 10.200.0.2.
+mmo-early-2026-12-25.txt left the DPA thread with two requests to post per packet. Does that
+need the DPA, or can the Arm core that makes a packet ready post them as well?
+
+What changed
+- "arm" as mmo_bench's last argument: the seal queue pair (the same create command, crypto bit
+  included) and a raw Ethernet send queue have their rings in Arm memory, one pair a ring, and a
+  core writes the requests the DPA thread writes. Same packets, slots, keys, engine and transmit rule.
+- "quic=armN", or armN as quic-open.sh's threads: N Arm cores stand in for the DPA threads on
+  the rings of real connections.
+- Both "arm" and "armed" end with 512,000 packets under 16,384 keys, every one checked. The other
+  configurations check one ring each.
+
+All of it one completion per batch posted together. ready_ns and post_ns are a core's time to
+make a packet ready and to post its seal and send and take their completions; turns that find
+nothing to do are left out. cores_busy is both times the rate. The cores poll, so they are
+occupied all the time.
+
+$ ~/moq-caps/setpriv --inh-caps +net_raw --ambient-caps +net_raw -- build/mmo_bench mlx5_0 gather 16 1280 arm
+  cores   rings in_flight   keys   Mpkts/s  Gbit/s ready_ns  post_ns cores_busy
+      1       1         8      1      1.67    16.1       66       94       0.27
+      1       1        16      1      2.40    23.0       60       53       0.27
+      1       1        32      1      3.06    29.4       56       33       0.27
+      1       1        64      1      3.61    34.7       52       22       0.27
+      1       1        32      1      3.06    29.3       56       32       0.27
+      2       2        32      1      6.01    57.6       52       31       0.50
+      3       3        32      1      7.22    69.3       54       31       0.61
+      4       4        32      1      7.27    69.8       54       31       0.62
+      8       8        32      1      7.27    69.8       53       31       0.61
+      1       2        32      1      6.01    57.7       49       32       0.49
+      2       4        32      1      7.29    70.0       48       32       0.59
+      3       6        32      1      7.29    69.9       51       32       0.61
+      4       8        32      1      7.28    69.9       50       33       0.60
+      8      16        32      1      7.24    69.5       51       33       0.61
+      1       4        32      1      7.20    69.1       48       32       0.58
+      2       8        32      1      7.29    70.0       49       34       0.60
+      3      12        32      1      7.28    69.9       51       34       0.62
+      4      16        32      1      7.24    69.5       51       35       0.62
+      8      32        32      1      6.92    66.4       51       34       0.59
+      2       8        32     16      7.29    70.0       49       34       0.60
+      2       8        32     64      7.29    70.0       49       35       0.61
+      2       8        32    256      7.29    70.0       49       37       0.63
+      2       8        32   1024      7.29    70.0       59       46       0.77
+      2       8        32   4096      7.29    70.0       76       45       0.88
+      2       8        32  16384      7.29    70.0       80       47       0.93
+512000 more packets on 8 rings, under 16384 keys, all check against OpenSSL
+the transmit rule dropped 158655477 frames, 1274.0 B each: all that were sent
+A second run was within 2% in rate and 5 ns in post_ns.
+
+The three ways side by side, run one after the other on this card, 32 in flight, a burst of 32
+in software (arm_fanout):
+                               Arm cores, prepared    DPA threads, prepared   Arm cores, OpenSSL
+  one core or thread           3.1 M packets/s;       1.25 M                  0.99 M
+                               7.2 M with 4 rings
+  most                         7.29 M                 7.31 M                  14.6 M on 16 cores
+  needed for 7.2 M             1 core                 8 threads, and the      8 cores
+                                                      Arm cores feeding them
+  Arm time a packet, 1 key     80-86 ns               57-60 ns                990-1,020 ns
+      16,384 keys              123-127 ns             71 ns                   1,110-1,260 ns
+  Arm cores' work at 7.25 M    0.6 (0.9)              0.4 (0.5)               about 7.4
+      (with 16,384 keys)
+
+Real connections: 256 clients on winterfell01, a 16,384-byte object, first ring entry to last
+packet out; second and third object of 3 runs each, alternating:
+  1 Arm core     3.8-4.5 ms        1 DPA thread    4.9-5.4 ms
+  2 Arm cores    4.0-4.6 ms        8 DPA threads   3.4-4.5 ms
+
+Findings
+- The DPA is not what makes this fast. One Arm core makes the packets ready and posts them at
+  the engine's limit, with 4 rings and 32 in flight on each. One ring is not enough for a core: it
+  waits for the engine.
+- What the DPA saves is the posting: 20-30 ns of Arm time a packet with one key and about 55
+  with 16,384, so 0.2 to 0.4 of a core at the engine's full rate. It takes 8 DPA threads to do it.
+- What does pay is making the header ready ahead and leaving the seal to the engine: about a
+  twelfth of the Arm time of sealing in software, a ninth with 16,384 keys.
+- Software still goes further if every core is given to it: 14.6 M on 16 cores, where the
+  engine stops at 7.3 M in this layout.
+- With real connections 1 Arm core does as well as 8 DPA threads. All are held back by the one
+  thread that reads the text lines and fills the rings.
+- Clients unmodified: 4, 64 and 256 connections on winterfell01 and 4 and 64 on the card read every
+  object whole, 1, 2 or 4 cores posting; with a datagram withheld (one run each place) the
+  server found it lost and resent it.
+
+Limits
+- No relay number. 80-125 ns is the whole of the Arm's work here because nothing else is
+  done: no QUIC stack, no acknowledgements. A relay has to reserve the packet numbers and pay for
+  those (quic-open's stack rows).
+- Packets are made ready just before they are posted, not ahead of the object.
+- shortcut: a core posts on rings of its own; nothing here shares a ring between cores.

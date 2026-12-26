@@ -1,7 +1,8 @@
-//! engine: seals the copies on the BlueField-3's AES-GCM engine through engine.c, one context
-//! per thread, many seals in flight, header protection as each completes.
+//! engine: seals the copies on the BlueField-3's AES-GCM engine, through DOCA (engine.c) or
+//! DPDK (dpdk.c), one context per thread, many seals in flight and posted in groups, header
+//! protection as each completes.
 
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::{ffi::c_int, ffi::c_void, mem::ManuallyDrop};
 
 use ring::aead::quic::{HeaderProtectionKey, AES_128};
 
@@ -9,32 +10,45 @@ use super::*;
 
 const TAG: usize = 16;
 
-extern "C" {
-    fn qe_load(lib_dir: *const c_char) -> c_int;
-    fn qe_open(depth: u32) -> *mut c_void;
-    fn qe_key(qe: *mut c_void, raw: *const u8) -> *mut c_void;
-    fn qe_key_free(key: *mut c_void);
-    fn qe_register(addr: *mut c_void, len: usize) -> *mut c_void;
-    fn qe_submit(
-        qe: *mut c_void,
-        mmap: *mut c_void,
-        key: *mut c_void,
-        start: *mut u8,
-        header_len: u32,
-        payload_len: u32,
-        nonce: *const u8,
-        user: u64,
-    ) -> c_int;
-    fn qe_poll(qe: *mut c_void, done: *mut u64, failed: *mut u32) -> u32;
+/// engine.h: struct seal
+#[repr(C)]
+struct Seal {
+    start: *mut u8,
+    key: *mut c_void,
+    user: u64,
+    header_len: u32,
+    payload_len: u32,
+    nonce: [u8; 12],
 }
 
-/// One thread's engine context, the buffer it builds its copies in (registered with the
-/// engine once, so it must never grow), and its connections' keys
+/// engine.h: struct engine_ops
+#[repr(C)]
+struct Ops {
+    load: unsafe extern "C" fn(u32, u32, u32) -> c_int,
+    open: unsafe extern "C" fn(u32, u32) -> *mut c_void,
+    key: unsafe extern "C" fn(*mut c_void, *const u8) -> *mut c_void,
+    key_free: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    buffer: unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
+    submit: unsafe extern "C" fn(*mut c_void, *const Seal, u32) -> c_int,
+    poll: unsafe extern "C" fn(*mut c_void, *mut u64, *mut u32) -> u32,
+}
+
+extern "C" {
+    static engine_doca: Ops;
+    #[cfg(quic_open_dpdk)]
+    static engine_dpdk: Ops;
+}
+
+/// One thread's engine context, the buffer it builds its copies in (the engine's, so it must
+/// never grow), and its connections' keys
 pub struct Engine {
-    qe: *mut c_void,
-    mmap: *mut c_void,
-    buf: Vec<u8>,
+    ops: &'static Ops,
+    context: *mut c_void,
+    buf: ManuallyDrop<Vec<u8>>,
     depth: usize,
+    group: usize,
+    /// Built and not yet posted, fewer than `group`
+    waiting: Vec<Seal>,
     in_flight: usize,
     done: Vec<u64>,
     /// By the connection's place in the thread's share: its packet key on the engine, and
@@ -43,68 +57,56 @@ pub struct Engine {
     hp: Vec<HeaderProtectionKey>,
 }
 
-// DOCA handles, each used by one thread at a time
+// Handles and pointers of one context, used by one thread at a time
 unsafe impl Send for Engine {}
 
-/// Loads DOCA and opens a context for each share of `conns`, with room for `depth` seals in
-/// flight and for each share's copies of an object, and makes its connections' keys.
-pub fn start(conns: &[Conn], share: usize, depth: usize) -> Vec<Engine> {
-    let dir = CString::new(env!("QUIC_OPEN_DOCA_LIB_DIR")).unwrap();
-    assert_eq!(
-        unsafe { qe_load(dir.as_ptr()) },
-        0,
-        "DOCA loaded and a device that seals AES-GCM opened"
-    );
-    // An object's packets carry at least 1,000 bytes each, in datagrams of at most 1,500
-    let room = share * (bytes() / 1000 + 2) * 1500;
+/// Opens a context for each share of `conns`, with room for `depth` seals in flight and for
+/// each share's copies of an object, and makes its connections' keys.
+pub fn start(conns: &[Conn], share: usize, depth: usize, group: usize, dpdk: bool) -> Vec<Engine> {
+    let ops = match dpdk {
+        #[cfg(quic_open_dpdk)]
+        true => unsafe { &engine_dpdk },
+        #[cfg(not(quic_open_dpdk))]
+        true => panic!("via=dpdk needs DPDK where this was built"),
+        false => unsafe { &engine_doca },
+    };
+    let contexts = conns.len().div_ceil(share) as u32;
+    assert_eq!(unsafe { (ops.load)(contexts, depth as u32, conns.len() as u32) }, 0, "an engine that seals AES-GCM");
+    let room = room(share);
     conns
         .chunks(share)
-        .map(|conns| {
-            let qe = unsafe { qe_open(depth as u32) };
-            assert!(!qe.is_null(), "an engine context");
-            let mut buf = Vec::<u8>::with_capacity(room);
-            let mmap = unsafe { qe_register(buf.as_mut_ptr().cast(), room) };
-            assert!(!mmap.is_null(), "the engine registered the thread's buffer");
-            let keys = conns.iter().map(|c| (key(qe, &c.key), c.key)).collect();
-            let hp = conns
-                .iter()
-                .map(|c| HeaderProtectionKey::new(&AES_128, &c.hp).unwrap())
-                .collect();
-            Engine {
-                qe,
-                mmap,
-                buf,
-                depth,
-                in_flight: 0,
-                done: vec![0; depth],
-                keys,
-                hp,
-            }
+        .enumerate()
+        .map(|(i, conns)| {
+            let context = unsafe { (ops.open)(i as u32, depth as u32) };
+            assert!(!context.is_null(), "an engine context");
+            let start = unsafe { (ops.buffer)(context, room) };
+            assert!(!start.is_null(), "a buffer the engine can seal in");
+            // Never grown nor dropped, so Rust's allocator never sees it
+            let buf = ManuallyDrop::new(unsafe { Vec::from_raw_parts(start, 0, room) });
+            let keys = conns.iter().map(|c| (key(ops, context, &c.key), c.key)).collect();
+            let hp = conns.iter().map(|c| HeaderProtectionKey::new(&AES_128, &c.hp).unwrap()).collect();
+            let (waiting, done) = (Vec::with_capacity(group), vec![0; depth]);
+            Engine { ops, context, buf, depth, group, waiting, in_flight: 0, done, keys, hp }
         })
         .collect()
 }
 
-fn key(qe: *mut c_void, raw: &[u8; 16]) -> *mut c_void {
-    let key = unsafe { qe_key(qe, raw.as_ptr()) };
+fn key(ops: &Ops, context: *mut c_void, raw: &[u8; 16]) -> *mut c_void {
+    let key = unsafe { (ops.key)(context, raw.as_ptr()) };
     assert!(!key.is_null(), "the engine took a key");
     key
 }
 
 /// Writes the object on each connection's stream, builds its copy with
-/// offload_build_unsealed, and seals the packets on the engine, keeping up to `depth` in
-/// flight and header-protecting each as it completes.
-pub fn work(
-    engine: &mut Engine,
-    conns: &mut [Conn],
-    ids: &[server::StreamId],
-    data: &[u8],
-) -> Work {
+/// offload_build_unsealed, and seals the packets on the engine, `group` posted at a time and
+/// up to `depth` in flight, header-protecting each as it completes.
+pub fn work(engine: &mut Engine, conns: &mut [Conn], ids: &[server::StreamId], data: &[u8]) -> Work {
     let begin = Instant::now();
-    let mut times = [Duration::ZERO; 5];
-    let base = engine.buf.as_ptr();
+    let mut times = [Duration::ZERO; 6];
+    let base = engine.buf.as_mut_ptr();
     engine.buf.clear();
     let mut copies = Vec::new();
-    // Every packet posted: its connection's place in the share and where it is
+    // Every packet built: its connection's place in the share and where it is
     let mut posted: Vec<(usize, server::UnsealedPacket)> = Vec::new();
     for (k, (c, &id)) in conns.iter_mut().zip(ids).enumerate() {
         let conn = c.server.conn();
@@ -115,89 +117,78 @@ pub fn work(
         let start = Instant::now();
         let packets = conn.offload_build_unsealed(start, id, &mut engine.buf);
         times[1] += start.elapsed();
-        assert_eq!(
-            engine.buf.as_ptr(),
-            base,
-            "the registered buffer never moves"
-        );
-        copies.push(
-            packets
-                .iter()
-                .map(|p| p.datagram.clone())
-                .collect::<Vec<_>>(),
-        );
+        assert_eq!(engine.buf.as_mut_ptr(), base, "the engine's buffer never moves");
+        copies.push(packets.iter().map(|p| p.datagram.clone()).collect::<Vec<_>>());
         for p in packets {
             // RFC 9001 6: a key update moves key and IV one step on. The stack starts one
             // on its own early in a connection, so it can fall inside a copy.
             if p.key_phase != c.phase {
                 c.secret = expand::<32>(&c.secret, "quic ku").to_vec();
-                (c.key, c.iv, c.phase) = (
-                    expand(&c.secret, "quic key"),
-                    expand(&c.secret, "quic iv"),
-                    !c.phase,
-                );
+                (c.key, c.iv, c.phase) = (expand(&c.secret, "quic key"), expand(&c.secret, "quic iv"), !c.phase);
             }
-            // The engine's new key: rare, and not counted. The old one goes once no seal in
-            // flight uses it.
+            // The engine's new key: rare, and counted apart. The old one goes once no seal
+            // uses it.
             if engine.keys[k].1 != c.key {
-                while engine.in_flight > 0 {
-                    collect(engine, &posted, &mut times);
-                }
-                unsafe { qe_key_free(engine.keys[k].0) };
-                engine.keys[k] = (key(engine.qe, &c.key), c.key);
-            }
-            while engine.in_flight == engine.depth {
-                collect(engine, &posted, &mut times);
+                finish(engine, &posted, &mut times);
+                let start = Instant::now();
+                unsafe { (engine.ops.key_free)(engine.context, engine.keys[k].0) };
+                engine.keys[k] = (key(engine.ops, engine.context, &c.key), c.key);
+                times[5] += start.elapsed();
             }
             let mut nonce = c.iv;
             for (n, b) in nonce[4..].iter_mut().zip(p.number.to_be_bytes()) {
                 *n ^= b;
             }
-            let start = Instant::now();
-            let datagram = &mut engine.buf[p.datagram.clone()];
-            let submitted = unsafe {
-                qe_submit(
-                    engine.qe,
-                    engine.mmap,
-                    engine.keys[k].0,
-                    datagram.as_mut_ptr(),
-                    p.header_len as u32,
-                    (datagram.len() - p.header_len - TAG) as u32,
-                    nonce.as_ptr(),
-                    posted.len() as u64,
-                )
-            };
-            times[2] += start.elapsed();
-            assert_eq!(submitted, 0, "the engine took a seal");
-            engine.in_flight += 1;
+            engine.waiting.push(Seal {
+                start: unsafe { base.add(p.datagram.start) },
+                key: engine.keys[k].0,
+                user: posted.len() as u64,
+                header_len: p.header_len as u32,
+                payload_len: (p.datagram.len() - p.header_len - TAG) as u32,
+                nonce,
+            });
             posted.push((k, p));
+            if engine.waiting.len() == engine.group {
+                post(engine, &posted, &mut times);
+            }
         }
     }
-    while engine.in_flight > 0 {
-        collect(engine, &posted, &mut times);
-    }
+    finish(engine, &posted, &mut times);
     let wall = begin.elapsed();
-    let copies = copies
-        .into_iter()
-        .map(|copy| copy.into_iter().map(|d| engine.buf[d].to_vec()).collect())
-        .collect();
-    Work {
-        times,
-        wall,
-        copies,
+    let copies = copies.into_iter().map(|copy| copy.into_iter().map(|d| engine.buf[d].to_vec()).collect()).collect();
+    Work { times, wall, copies }
+}
+
+/// Posts the waiting seals as one group, once there is room for them in flight.
+fn post(engine: &mut Engine, posted: &[(usize, server::UnsealedPacket)], times: &mut [Duration; 6]) {
+    let n = engine.waiting.len();
+    while engine.in_flight + n > engine.depth {
+        collect(engine, posted, times);
+    }
+    let start = Instant::now();
+    let submitted = unsafe { (engine.ops.submit)(engine.context, engine.waiting.as_ptr(), n as u32) };
+    times[2] += start.elapsed();
+    assert_eq!(submitted, 0, "the engine took the seals");
+    engine.in_flight += n;
+    engine.waiting.clear();
+}
+
+/// Posts what waits and collects everything in flight.
+fn finish(engine: &mut Engine, posted: &[(usize, server::UnsealedPacket)], times: &mut [Duration; 6]) {
+    if !engine.waiting.is_empty() {
+        post(engine, posted, times);
+    }
+    while engine.in_flight > 0 {
+        collect(engine, posted, times);
     }
 }
 
 /// Takes the seals the engine has finished and header-protects their packets (RFC 9001 5.4).
 /// A poll that finds none counts as waiting.
-fn collect(
-    engine: &mut Engine,
-    posted: &[(usize, server::UnsealedPacket)],
-    times: &mut [Duration; 5],
-) {
+fn collect(engine: &mut Engine, posted: &[(usize, server::UnsealedPacket)], times: &mut [Duration; 6]) {
     let start = Instant::now();
     let mut failed = 0;
-    let n = unsafe { qe_poll(engine.qe, engine.done.as_mut_ptr(), &mut failed) } as usize;
+    let n = unsafe { (engine.ops.poll)(engine.context, engine.done.as_mut_ptr(), &mut failed) } as usize;
     assert_eq!(failed, 0, "the engine sealed every packet");
     if n == 0 {
         times[4] += start.elapsed();

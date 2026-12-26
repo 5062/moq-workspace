@@ -5,6 +5,9 @@
 #define AES_BLOCK_H
 
 #include <stdint.h>
+#ifdef __ARM_FEATURE_CRYPTO
+#include <arm_neon.h>
+#endif
 
 #define AES_TABLES_BYTES (256 * 4 + 256) /* te[256] then sbox[256] */
 #define AES_RK_WORDS 44
@@ -70,6 +73,27 @@ static inline void aes_chain(const uint32_t *te, const uint8_t *sbox, const uint
 			k = first;
 	}
 }
+
+#ifdef __ARM_FEATURE_CRYPTO
+/* One block with ARMv8's AESE/AESMC, for the Arm side. */
+static inline void aes128_aese(const uint8x16_t k[11], uint8_t b[16])
+{
+	uint8x16_t s = vld1q_u8(b);
+	for (int r = 0; r < 9; r++)
+		s = vaesmcq_u8(vaeseq_u8(s, k[r]));
+	vst1q_u8(b, veorq_u8(vaeseq_u8(s, k[9]), k[10]));
+}
+
+static inline void aese_keys(const uint32_t *rk, uint8x16_t k[11])
+{
+	for (int r = 0; r < 11; r++) {
+		uint8_t bytes[16];
+		for (int w = 0; w < 4; w++)
+			aes_store(bytes + 4 * w, rk[4 * r + w]);
+		k[r] = vld1q_u8(bytes);
+	}
+}
+#endif
 
 static inline uint8_t aes_rotl8(uint8_t x, int s)
 {

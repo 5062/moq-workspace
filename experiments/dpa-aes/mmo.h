@@ -66,6 +66,8 @@ enum {
 struct queue {
 	flexio_uintptr_t ring, cq_ring, cq_dbr;
 	uint32_t cqn, qpn;
+	struct mlx5dv_devx_umem *umem; /* the ring, then its doorbell record, if they are in Arm memory */
+	struct mlx5dv_devx_uar *uar;   /* and the doorbell page that goes with them */
 };
 
 extern flexio_func_t mmo_post;
@@ -125,15 +127,19 @@ static void mmo_qp(struct queue *q)
 	SET(create_qp_in, in, qpc_ext, 1);
 	SET(qpc_extension, AT(create_qp_in, in, qpc_extension_and_pas_list), mmo, 1);
 	SET(qpc, qpc, pd, pdn); /* service type 0 is RC */
-	SET(qpc, qpc, uar_page, uar_id);
-	qpc[0x10] = 0x80; /* reserved in DPDK's layout; FlexIO sets it: no doorbell record */
+	SET(qpc, qpc, uar_page, q->umem ? q->uar->page_id : uar_id);
+	if (q->umem) {
+		SET(qpc, qpc, dbr_umem_id, q->umem->umem_id);
+		SET(qpc, qpc, dbr_addr, 64 << LOG_DEPTH);
+	} else
+		qpc[0x10] = 0x80; /* reserved in DPDK's layout; FlexIO sets it: no doorbell record */
 	SET(qpc, qpc, cqn_snd, q->cqn);
 	SET(qpc, qpc, cqn_rcv, q->cqn);
 	SET(qpc, qpc, log_sq_size, LOG_DEPTH);
 	SET(qpc, qpc, rq_type, 3); /* no receive queue */
 	SET(qpc, qpc, dbr_umem_valid, 1);
-	SET(create_qp_in, in, wq_umem_offset, q->ring - heap.base_addr);
-	SET(create_qp_in, in, wq_umem_id, flexio_process_get_dumem_id(proc));
+	SET(create_qp_in, in, wq_umem_offset, q->umem ? 0 : q->ring - heap.base_addr);
+	SET(create_qp_in, in, wq_umem_id, q->umem ? q->umem->umem_id : flexio_process_get_dumem_id(proc));
 	SET(create_qp_in, in, wq_umem_valid, 1);
 	struct mlx5dv_devx_obj *qp = mlx5dv_devx_obj_create(ctx, in, sizeof(in), out, sizeof(out));
 	if (qp == NULL)

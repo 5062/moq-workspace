@@ -1,0 +1,81 @@
+BlueField-3 Arm side of winterfell02 (16 Cortex-A78AE), nothing else running on the card,
+DOCA 3.4.0112, upstream DPDK 26.03 (Nix).
+Does posting seals in groups, or going through DPDK instead of DOCA, make the AES-GCM engine
+cheaper for the Arm cores than sealing in software? Follows quic-engine-2026-12-21.txt.
+
+quic-open/ (release build) on workspace 9c114f8 plus the change this file came with, against the
+Quinn fork's dpa-first-transmission at e1c94cad. "arm" seals in software with offload_build.
+"engine" builds with offload_build_unsealed and seals on the engine, through DOCA (engine.c)
+or DPDK (dpdk.c), group=G seals per post, 256 in flight on each thread. Same packets, buffers
+and timers for all. warm=N objects go first, untimed, so no timing holds a connection's
+first key update. Clients are unmodified quinn-proto and opened every packet.
+
+$ quic-open/target/release/quic-open 127.0.0.1 conns=64 warm=20 arm threads=T
+$ quic-open/target/release/quic-open 127.0.0.1 conns=64 warm=20 engine threads=T depth=256 group=G [via=dpdk]
+
+"busy" is all a thread did per packet but writing the streams and polling an idle engine:
+building, sealing or posting, collecting, header protection, and the loop around them.
+Medians of 5 interleaved runs; 54 packets of 1,452 bytes a copy.
+
+ busy, ns a packet      arm    DOCA, 1   DOCA, 32   DPDK, 1   DPDK, 32
+   1 thread            1375      1277       1063      1094        892
+   2                   1455      1405       1108      1158        967
+   4                   1616      1452       1203      1229       1067
+   8                   1656      1644       1346      1388       1230
+
+ posting + collecting and header protection, ns a packet (building is the rest)
+   1 thread               -   327+132    139+153    147+61      66+55
+   8                      -   486+137    221+157    241+69     119+77
+
+ a second set of 5 runs, with the combined rate counted to the slowest thread's end
+   us a copy, stream writes included; packets/s from all threads
+   1 thread     arm 81.9, 0.66 M     DOCA, 32  68.1, 0.79 M     DPDK, 32  58.5, 0.92 M
+   2            arm 88.5, 1.20 M     DOCA, 32  70.2, 1.53 M     DPDK, 32  60.5, 1.77 M
+   4            arm 90.9, 2.32 M     DOCA, 32  72.9, 2.91 M     DPDK, 32  67.4, 3.16 M
+   8            arm 95.4, 4.15 M     DOCA, 32  82.8, 4.86 M     DPDK, 32  77.1, 5.07 M
+
+ 16,384-byte objects, the relay's (12 packets here), 256 connections, warm=85
+   busy, ns a packet    arm    DOCA, 12   DPDK, 12   DPDK, 32
+   4 threads           1683      1348       1188       1176
+   8                   1783      1509       1347       1321
+   us a copy, 8 threads: 24.0, 21.5, 19.6, 19.2
+
+Findings
+- Groups help both. DOCA's post falls from 327 to 139 ns on one thread and 486 to 221 on
+  eight. On DPDK, groups of 8 are near groups of 32, and 64 is no better.
+- DPDK is cheaper than DOCA at the same group: 196 ns a packet for posting, collecting and
+  header protection on 8 threads against 378. The engine and the packets are the same.
+- Against software, a thread is busy 26% less a packet with DPDK in groups of 32 on 8 threads,
+  35% on one; DOCA in groups of 32, 19% and 23%. With 16 KiB objects on 8 threads, 26%
+  (DPDK) and 15% (DOCA, groups of 12), and a copy takes 4.8 us less through DPDK.
+- The engine never kept a thread waiting: 0-3 ns a packet polling with nothing done.
+- Everything gets dearer with threads, building most: 726 to 957 ns from 1 to 8 with DPDK.
+- DPDK held 4,096 in flight on a thread, and 2,048 on each of 4, in 10 runs each with every
+  packet opened. DOCA stays capped at 256 (engine.c). More than 256 gained nothing.
+- A new key on the engine costs 30-90 us through either, a connection's first key
+  update and its join each needing one.
+- DPDK seals on the scalable function the relay sends from too (auxiliary:mlx5_core.sf.2),
+  also with the port's network driver on it (class=crypto:eth), at the same cost: 1.21 and
+  1.24 us, one run each. No frame was sent, so the two were not used together.
+- drop=100 passed 3 of 3 through each: the withheld packet was found lost and resent.
+
+What DPDK asks of a caller
+- A session fixes the header's length, so a key needs one for each packet number length.
+- header | payload | tag must be contiguous, or the driver adds a gather request.
+- A queue needs more descriptors than one dequeue takes. When a dequeue empties a queue that
+  was exactly full, mlx5_crypto_gcm_fill_op copies no pointers but counts the ops: with 64
+  descriptors and dequeues of 64 this crashed. dpdk.c asks for at least 128.
+- An mbuf over outside memory needs a shinfo, which the mlx5 driver reads.
+
+Corrections to quic-engine-2026-12-21.txt
+- Its times a copy and its packets/s are not a fair comparison: arm's time a copy included
+  copying the datagrams out for the clients, engine's included a key update, and both rates
+  included both. That engine mode gave fewer packets/s than arm on 2 and 4 threads came
+  from that. Its Arm time a packet stands, though it left out the loop around the calls.
+
+The relay was tried next: docs/arm-fast-path-results.md. It gained 7-10% of CPU a copy, but
+only after flushing each packet from the core's cache before posting it, which this harness
+does not do.
+This harness differs from it: here ring seals, where the relay has aws-lc; nothing is sent, so
+neither the send nor a copy into its mbufs is counted; packets are 1,452 bytes, the relay's
+1,200. Threads are not pinned. A post in a group of 1 includes two clock reads, 37 ns each.

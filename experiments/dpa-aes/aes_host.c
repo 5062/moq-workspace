@@ -40,25 +40,6 @@ static double now_ns(void)
 	return ts.tv_sec * 1e9 + ts.tv_nsec;
 }
 
-/* ARMv8 AESE/AESMC: what header protection costs if it stays on the Arm cores. */
-static void aes128_aese(const uint8x16_t k[11], uint8_t b[16])
-{
-	uint8x16_t s = vld1q_u8(b);
-	for (int r = 0; r < 9; r++)
-		s = vaesmcq_u8(vaeseq_u8(s, k[r]));
-	vst1q_u8(b, veorq_u8(vaeseq_u8(s, k[9]), k[10]));
-}
-
-static void aese_keys(const uint32_t *rk, uint8x16_t k[11])
-{
-	for (int r = 0; r < 11; r++) {
-		uint8_t bytes[16];
-		for (int w = 0; w < 4; w++)
-			aes_store(bytes + 4 * w, rk[4 * r + w]);
-		k[r] = vld1q_u8(bytes);
-	}
-}
-
 static void fips197_check(void)
 {
 	uint8_t key[16], pt[16], out[16];

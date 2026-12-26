@@ -18,8 +18,8 @@ flexio=/opt/mellanox/flexio
 	--devicecc-options="-O2 -Wall -Wextra -DFLEXIO_DEV_ALLOW_EXPERIMENTAL_API -I$flexio/include -I$PWD" \
 	--app-name=mmo_app
 for p in mmo_probe mmo_bench; do
-	gcc -O2 -Wall -Wextra $p.c build/mmo_dev.a $(pkg-config --cflags --libs libflexio) \
-		-libverbs -lmlx5 -lcrypto -o build/$p
+	gcc -O2 -Wall -Wextra -march=armv8.2-a+crypto $p.c build/mmo_dev.a $(pkg-config --cflags --libs libflexio) \
+		-libverbs -lmlx5 -lcrypto -lpthread -o build/$p
 done
 # The same fan-out packet built and sent by Arm cores alone, to compare with mmo_bench gather ... send.
 gcc -O2 -Wall -Wextra arm_fanout.c -libverbs -lmlx5 -lcrypto -lpthread -o build/arm_fanout

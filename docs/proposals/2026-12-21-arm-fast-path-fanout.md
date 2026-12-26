@@ -139,6 +139,13 @@ second; all of it is tokio worker time. p99 forwarding latency is the trace's
   is 0.72–0.78 µs of that; posting, collecting, and header protection add
   0.43–0.52 µs back. The sweep stops at 256 in flight per context: past 512 a
   context reports corrupt seals as done, though DOCA says it takes 65,536.
+  **Revisited on 2026-12-25** (`quic-engine-dpdk-2026-12-25.txt`): posting in
+  groups of 32 through DPDK's crypto interface, a thread is busy 1.23 µs per
+  packet on 8 threads against 1.66 in software, 26% less; batched DOCA, 1.35.
+  The per-copy times above were not a fair comparison; that file says why. The
+  halving rule below no longer decides it. In the relay it takes
+  54.5 µs a copy at 400 subscribers against 60.6 in software, once packets are
+  flushed from the core's cache before posting (`../arm-fast-path-results.md`).
 - [x] Gate: building and sealing cost at most 1.3 µs per packet in `arm` mode.
   If not, the fast path is no faster than `poll_transmit` and the plan stops.
   Stage 2 uses `engine` mode if, at the depth a 400-subscriber fan-out gives,

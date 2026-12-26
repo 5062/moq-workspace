@@ -1,0 +1,121 @@
+BlueField-3 Arm side (winterfell02), firmware 32.49.1014, device mlx5_0, card otherwise idle;
+remote clients on winterfell01, 10.200.0.2.
+A DPA thread spent about 6,600 cycles on a packet, most of it computing header protection in
+software and reading the ciphertext for it (mmo-send-2026-12-15.txt). Can the Arm side do
+that before the packet is sealed, so the thread only posts the seal and the send?
+
+What changed
+- Header protection's sample is the first 16 bytes of ciphertext, as our packet numbers have
+  4 bytes. GCM is a counter mode, so those are the first 16 bytes of plaintext XOR one AES block of
+  the nonce. The STREAM frame's header is now 17 bytes (type, stream ID and offset as 8-byte
+  varints, no length), so it covers them, and the mask does not depend on the object's data.
+- The Arm side writes the engine's side record, the AAD and the finished, protected frame
+  header into the packet's slot: two AES blocks with the ARMv8 instructions. The thread
+  reads a 16-byte row (key, memory key, length) and posts the two requests. It does no AES,
+  reads no ciphertext and writes no side record.
+- "armed" as mmo_bench's last argument measures it; up to 8 Arm threads refill the rings.
+  "quic" now always works this way. "send" keeps the old path, to compare with.
+- A full packet carries 1,183 bytes of the object, not 1,192.
+
+$ ~/moq-caps/setpriv --inh-caps +net_raw --ambient-caps +net_raw -- build/mmo_bench mlx5_0 gather 16 1280 armed
+DPA clock 1.862 GHz; 168 threads, the first 12 on a core each; 1200 B payload, gather, 16 shared copies 1280 B apart, header protection and send
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+
+threads in_flight   keys   Mpkts/s  Gbit/s  dpa_cyc/pkt  dpa_ns/pkt arm_ns/pkt
+a completion per request:
+      1         8      1      0.76     7.3         2357        1266         82
+      2         8      1      1.48    14.2         2394        1286         80
+      4         8      1      2.64    25.3         2611        1402         77
+      8         8      1      5.16    49.6         2734        1468         79
+     12         8      1      6.99    67.1         2941        1579         76
+     24         8      1      6.58    63.1         5915        3177         80
+     48         8      1      6.22    59.7         6228        3345         84
+      1        16      1      0.99     9.5         1825         980         66
+      2        16      1      2.00    19.2         1799         966         67
+      4        16      1      3.93    37.7         1825         980         65
+      8        16      1      7.09    68.0         1882        1011         67
+     12        16      1      7.20    69.1         2877        1545         75
+     24        16      1      6.59    63.3         4683        2515         81
+     48        16      1      6.22    59.7         7313        3927         76
+      1        32      1      1.22    11.7         1475         792         56
+      2        32      1      2.41    23.2         1490         800         56
+      4        32      1      4.68    44.9         1496         804         58
+      8        32      1      7.18    68.9         1871        1005         70
+     12        32      1      7.17    68.8         2673        1435         72
+     24        32      1      6.60    63.3         5685        3053         64
+     48        32      1      6.26    60.1         7205        3870         67
+one completion per batch posted together:
+      1         8      1      0.85     8.2         1676         900         81
+      2         8      1      1.67    16.0         1662         893         82
+      4         8      1      3.31    31.8         1677         901         83
+      8         8      1      5.97    57.3         1764         948         89
+     12         8      1      7.20    69.1         1768         949         86
+     24         8      1      6.62    63.5         1739         934         88
+     48         8      1      6.28    60.3         1834         985         86
+      1        16      1      1.11    10.6         1304         701         66
+      2        16      1      2.20    21.1         1279         687         65
+      4        16      1      4.36    41.8         1306         701         67
+      8        16      1      7.25    69.6         1352         726         67
+     12        16      1      7.28    69.9         1327         713         68
+     24        16      1      6.64    63.8         1339         719         68
+     48        16      1      6.31    60.6         1400         752         70
+      1        32      1      1.26    12.1         1117         600         59
+      2        32      1      2.49    23.9         1119         601         58
+      4        32      1      4.82    46.3         1112         597         59
+      8        32      1      7.25    69.6         1145         615         58
+     12        32      1      7.25    69.6         1157         621         60
+     24        32      1      6.64    63.8         1143         614         58
+     48        32      1      5.88    56.4         1281         688         60
+      8        32     16      7.25    69.6         1150         617         58
+      8        32     64      7.25    69.6         1145         615         57
+      8        32    256      7.25    69.6         1157         622         58
+      8        32   1024      7.25    69.6         1155         620         59
+      8        32   4096      7.24    69.5         1146         616         64
+      8        32  16384      7.30    70.1         1151         618         69
+the transmit rule dropped 255905765 frames, 1274.0 B each: all that were sent
+
+The old path on the same card the same day ("send", unchanged sources), 32 in flight, one
+completion per batch posted together:
+threads in_flight   keys  Mseals/s  Gbit/s by_cycles ns_to_finish dpa_cyc/seal dpa_ns/seal
+      1        32      1      0.26     2.5      0.27       124892         6664        3579
+     12        32      1      3.01    28.9      3.12       127738         6735        3617
+     24        32      1      5.78    55.5      6.00       132782         6955        3735
+     48        32      1      6.26    60.1      6.61       245258         7233        3885
+
+Real connections: 256 clients on winterfell01, a 16,384-byte object (14 packets), the
+sender's first ring entry to its last packet out; second and third object of 3 runs each,
+old and new alternating:
+ threads    old             new
+  1         19.8-20.1 ms    4.9-5.6 ms
+  8         2.9-3.4 ms      3.4-4.1 ms
+ 12         2.9-3.7 ms      3.8-4.5 ms
+Arm time to write one ring entry, second and third object: old 50-60 ns, new 128-200 ns.
+
+$ ./quic-open.sh enp3s0f0s0 18 256 "" remote 8 16384                                      (on the card)
+$ quic-open/target/release/quic-open 10.200.0.2 conns=256 bytes=16384 client 10.200.0.3   (on winterfell01)
+
+Findings
+- The early mask is right. One ring of every configuration checks against OpenSSL, which
+  masks from the real ciphertext, and unmodified quinn-proto clients read every object whole:
+  9 timed runs with 256 clients on winterfell01, and 1, 1,184, 16,384 and 75,712 bytes with 4 to
+  64, three of these with a datagram withheld, which the server found lost and resent. 3
+  runs with the clients on the card pass, and 11 in software on the workstation.
+- One thread sends a packet every 0.79 us (1.26 M/s), 4.8 times the old path's rate, and is
+  busy for 0.60 us of it. That passes the 1.0 us gate, the cost of a packet in Arm software.
+- 8 threads send 7.25 M packets/s (69.6 Gbit/s). More threads do not help, and 24 or 48 are
+  slower. The engine's own limit in this layout is about 7.2 M seals/s. The old path did
+  not pass 6.4 M with up to 48 threads.
+- The rate does not fall with up to 16,384 keys.
+- A packet costs the Arm side 57-90 ns to make ready, in groups of at least 8.
+- With real connections one ring is 4 times faster, but 8 and 12 rings are 15-30% slower than
+  before. One Arm thread reads the text lines and fills every ring, and it now does more for
+  each entry. That thread is probably the limit, and it accounts for about half of the
+  difference (0.12 us more on each of 3,584 entries is 0.4 ms); the rest was not separated.
+
+Limits
+- Nothing is prepared ahead of an object yet: the Arm side makes packets ready when
+  the object is written. Doing it earlier needs the packet numbers and stream offsets reserved
+  before, and dropping what is ready if the connection sends something else first or its keys change.
+- No relay number. An Arm core can post the same two requests itself, see
+  arm-early-2026-12-25.txt.
+- The payload and connection ID lengths are fixed as before, IPv4 and AES-128-GCM only.

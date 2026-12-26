@@ -1,7 +1,7 @@
 // quic-open's engine mode: seals QUIC packets in place on the BlueField-3 AES-GCM engine
-// through DOCA, many in flight, one context per thread. A caller submits a packet at a time
-// and polls for the ones done, to header-protect them as they complete. Built by build.rs
-// when DOCA's headers are there.
+// through DOCA (engine.h), many in flight, one context per thread. Only a group's last seal
+// asks DOCA to flush, so the group reaches the engine at once. Built by build.rs when DOCA's
+// headers are there.
 //
 // DOCA is loaded with dlopen rather than linked, as quinn-proto/doca/shim.c on the Quinn
 // fork's doca-sealer branch does: this program is built against Nix's glibc, whose loader
@@ -22,8 +22,7 @@
 #include <doca_mmap.h>
 #include <doca_pe.h>
 
-#define TAG 16
-#define NONCE 12
+#include "engine.h"
 
 #define DOCA_FUNCTIONS(X)                                     \
 	X(doca_error_get_descr)                               \
@@ -53,7 +52,7 @@
 	X(doca_buf_dec_refcount)                              \
 	X(doca_aes_gcm_task_encrypt_alloc_init)               \
 	X(doca_aes_gcm_task_encrypt_as_task)                  \
-	X(doca_task_submit)                                   \
+	X(doca_task_submit_ex)                                \
 	X(doca_task_get_status)                               \
 	X(doca_task_free)
 
@@ -73,10 +72,11 @@ struct qe {
 	struct doca_pe *pe;
 	struct doca_aes_gcm *gcm;
 	struct doca_buf_inventory *inventory;
+	struct doca_mmap *mmap; // the one buffer it seals in
 	struct slot *slots;
 	uint32_t free;   // first free slot, or depth when none is
 	uint32_t depth;
-	uint64_t *done;  // users of seals completed since the last qe_poll
+	uint64_t *done;  // users of seals completed since the last poll
 	uint32_t ndone;
 	uint32_t failed;
 };
@@ -94,10 +94,10 @@ static int fail(const char *what, doca_error_t err)
 			return fail(#call, e_); \
 	} while (0)
 
-// Loads DOCA from `lib_dir` and opens the first device that seals with a 128-bit tag.
-// Returns 0, or prints why not and returns -1.
-int qe_load(const char *lib_dir)
+// Loads DOCA and opens the first device that seals with a 128-bit tag.
+static int load(uint32_t contexts, uint32_t depth, uint32_t keys)
 {
+	(void)contexts, (void)depth, (void)keys;
 	const char *system = "/lib/aarch64-linux-gnu";
 	const char *deps[] = {"libstdc++.so.6", "libnl-3.so.200", "libnl-route-3.so.200", "libibverbs.so.1",
 			      "libmlx5.so.1"};
@@ -112,7 +112,7 @@ int qe_load(const char *lib_dir)
 	void *handles[2];
 	const char *libs[] = {"libdoca_common.so.2", "libdoca_aes_gcm.so.2"};
 	for (int i = 0; i < 2; i++) {
-		snprintf(path, sizeof path, "%s/%s", lib_dir, libs[i]);
+		snprintf(path, sizeof path, "%s/%s", DOCA_LIB_DIR, libs[i]);
 		if (!(handles[i] = dlopen(path, RTLD_NOW | RTLD_GLOBAL))) {
 			fprintf(stderr, "quic-open engine: %s\n", dlerror());
 			return -1;
@@ -185,9 +185,9 @@ static int start(struct qe *qe)
 	return 0;
 }
 
-// A context for one thread with room for `depth` seals in flight, or NULL.
-struct qe *qe_open(uint32_t depth)
+static void *open_context(uint32_t index, uint32_t depth)
 {
+	(void)index;
 	struct qe *qe = calloc(1, sizeof *qe);
 	qe->depth = depth;
 	qe->slots = calloc(depth, sizeof *qe->slots);
@@ -199,73 +199,84 @@ struct qe *qe_open(uint32_t depth)
 	return qe;
 }
 
-// A 16-byte AES key on `qe`'s context, or NULL.
-void *qe_key(struct qe *qe, const uint8_t *raw)
+static void *key(void *context, const uint8_t *raw)
 {
+	struct qe *qe = context;
 	struct doca_aes_gcm_key *key = NULL;
 	if (p_doca_aes_gcm_key_create(qe->gcm, raw, DOCA_AES_GCM_KEY_128, &key) != DOCA_SUCCESS)
 		return NULL;
 	return key;
 }
 
-void qe_key_free(void *key)
+static void key_free(void *context, void *key)
 {
+	(void)context;
 	p_doca_aes_gcm_key_destroy(key);
 }
 
-// Makes [addr, addr + len) readable and writable by the engine, or returns NULL. The memory
-// must stay allocated for as long as seals use it.
-void *qe_register(void *addr, size_t len)
+static uint8_t *buffer(void *context, size_t len)
 {
-	struct doca_mmap *mmap;
-	if (p_doca_mmap_create(&mmap) != DOCA_SUCCESS)
+	struct qe *qe = context;
+	len = (len + 4095) / 4096 * 4096;
+	uint8_t *start = aligned_alloc(4096, len);
+	if (!start || p_doca_mmap_create(&qe->mmap) != DOCA_SUCCESS ||
+	    p_doca_mmap_set_memrange(qe->mmap, start, len) != DOCA_SUCCESS ||
+	    p_doca_mmap_add_dev(qe->mmap, dev) != DOCA_SUCCESS || p_doca_mmap_start(qe->mmap) != DOCA_SUCCESS)
 		return NULL;
-	if (p_doca_mmap_set_memrange(mmap, addr, len) != DOCA_SUCCESS || p_doca_mmap_add_dev(mmap, dev) != DOCA_SUCCESS ||
-	    p_doca_mmap_start(mmap) != DOCA_SUCCESS)
-		return NULL;
-	return mmap;
+	return start;
 }
 
-// Seals the packet at `start` in place: `header_len` bytes authenticated, `payload_len`
-// encrypted, the tag written after them. Needs a free slot: at most `depth` seals in flight.
-// `user` comes back from qe_poll once the packet is sealed. Returns 0, or -1.
-int qe_submit(struct qe *qe, void *mmap, void *key, uint8_t *start, uint32_t header_len, uint32_t payload_len,
-	      const uint8_t *nonce, uint64_t user)
+static int submit_one(struct qe *qe, const struct seal *seal, uint32_t flags)
 {
 	if (qe->free == qe->depth)
 		return -1;
 	uint32_t i = qe->free;
 	struct slot *s = &qe->slots[i];
-	uint32_t len = header_len + payload_len;
-	if (p_doca_buf_inventory_buf_get_by_args(qe->inventory, mmap, start, len, start, len, &s->src) != DOCA_SUCCESS)
+	uint32_t len = seal->header_len + seal->payload_len;
+	if (p_doca_buf_inventory_buf_get_by_args(qe->inventory, qe->mmap, seal->start, len, seal->start, len, &s->src) !=
+	    DOCA_SUCCESS)
 		return -1;
-	if (p_doca_buf_inventory_buf_get_by_args(qe->inventory, mmap, start, len + TAG, start, 0, &s->dst) !=
-	    DOCA_SUCCESS) {
+	if (p_doca_buf_inventory_buf_get_by_args(qe->inventory, qe->mmap, seal->start, len + TAG, seal->start, 0,
+						 &s->dst) != DOCA_SUCCESS) {
 		p_doca_buf_dec_refcount(s->src, NULL);
 		return -1;
 	}
 	struct doca_aes_gcm_task_encrypt *task;
-	if (p_doca_aes_gcm_task_encrypt_alloc_init(qe->gcm, s->src, s->dst, key, nonce, NONCE, TAG, header_len,
-						   (union doca_data){.u64 = i}, &task) != DOCA_SUCCESS ||
-	    p_doca_task_submit(p_doca_aes_gcm_task_encrypt_as_task(task)) != DOCA_SUCCESS) {
+	if (p_doca_aes_gcm_task_encrypt_alloc_init(qe->gcm, s->src, s->dst, seal->key, seal->nonce, NONCE, TAG,
+						   seal->header_len, (union doca_data){.u64 = i}, &task) != DOCA_SUCCESS ||
+	    p_doca_task_submit_ex(p_doca_aes_gcm_task_encrypt_as_task(task), flags) != DOCA_SUCCESS) {
 		p_doca_buf_dec_refcount(s->src, NULL);
 		p_doca_buf_dec_refcount(s->dst, NULL);
 		return -1;
 	}
-	s->user = user;
+	s->user = seal->user;
 	qe->free = s->next_free;
 	return 0;
 }
 
-// Collects the seals completed since the last call into `done` (room for `depth`), and
-// returns how many. Sets *failed to the number of failed seals so far.
-uint32_t qe_poll(struct qe *qe, uint64_t *done, uint32_t *failed)
+static int submit(void *context, const struct seal *seals, uint32_t n)
 {
+	// Completions of all but the last may be reported with it, unless told otherwise
+	static int reports = -1;
+	if (reports < 0)
+		reports = getenv("QUIC_OPEN_DOCA_EACH_REPORT") ? 0 : DOCA_TASK_SUBMIT_FLAG_OPTIMIZE_REPORTS;
+	for (uint32_t i = 0; i < n; i++)
+		if (submit_one(context, &seals[i], i == n - 1 ? DOCA_TASK_SUBMIT_FLAG_FLUSH : (uint32_t)reports) != 0)
+			return -1;
+	return 0;
+}
+
+static uint32_t poll(void *context, uint64_t *done, uint32_t *failed)
+{
+	struct qe *qe = context;
 	while (p_doca_pe_progress(qe->pe))
 		;
 	uint32_t n = qe->ndone;
 	memcpy(done, qe->done, n * sizeof *done);
 	qe->ndone = 0;
-	*failed = qe->failed;
+	*failed += qe->failed;
+	qe->failed = 0;
 	return n;
 }
+
+const struct engine_ops engine_doca = {load, open_context, key, key_free, buffer, submit, poll};

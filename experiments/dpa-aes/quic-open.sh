@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Three objects of up to 64 QUIC packets, each fanned out to several connections by DPA threads
-# that seal on the engine, header-protect and send, each fed through a ring by a sender that
-# stays up; the connections' stacks (the Quinn fork) only reserved the packet numbers, and
-# their keys and stream IDs differ. Read by unmodified quinn-proto clients (quic-open/). On
+# that seal on the engine and send, headers already protected, each fed through a ring by a
+# sender that stays up; the connections' stacks (the Quinn fork) only reserved the packet
+# numbers, and their keys and stream IDs differ. Read by unmodified quinn-proto clients (quic-open/). On
 # the BlueField-3 Arm side, after ./build.sh, from a tree laid out like the workspace:
 # ../../deps/quinn-dpa-offload and ../../moq-trace. Arguments: a netdev of this card, its
 # representor's port on mlx5_0 (rdma link), how many connections, and optionally which
@@ -13,8 +13,9 @@
 # this process. The servers wait on this netdev's address for the clients to connect, which
 # are the same program on another machine, built there the same way and started after this:
 #   quic-open/target/release/quic-open ITS_IP conns=CONNECTIONS [drop=N] [bytes=N] client THIS_NETDEVS_IP
-# Then how many DPA threads send (1 if left out); a connection always has the same one. Last,
-# an object's length in bytes, 1 to 76288 (64 packets), which the clients elsewhere need too.
+# Then how many DPA threads send (1 if left out), or armN for N Arm cores instead; a
+# connection always has the same one. Last,
+# an object's length in bytes, 1 to 75712 (64 packets), which the clients elsewhere need too.
 set -eu
 cd "$(dirname "$0")"
 netdev=${1:-enp3s0f0s0} ib_port=${2:-18} conns=${3:-4} drop=${4:-} far=${5:-} threads=${6:-1} bytes=${7:-}

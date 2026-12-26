@@ -12,9 +12,9 @@
 //! those differ by connection and change: the first connection has had a stream already, the
 //! last one's client updates the keys before the second object, and any server may at a
 //! point of its own choosing. With `mmo_bench ... quic` (see ../quic-open.sh) a DPA thread
-//! seals, header-protects and sends the packets, connection after connection from the one
-//! copy of the data, and they arrive on a UDP socket here, from the address the clients know
-//! their servers by. With `soft` this program seals them itself, so the stack side can be
+//! seals and sends the packets, their headers already protected, connection after connection
+//! from the one copy of the data, and they arrive on a UDP socket here, from the address the
+//! clients know their servers by. With `soft` this program seals them itself, so the stack side can be
 //! tested off the card. Either way a client's acknowledgements go back to its server, and
 //! whatever the server sends in answer goes to the client.
 //!
@@ -34,11 +34,17 @@
 //! threads wrote and built together.
 //!
 //! With `engine` the threads build the packets with `Connection::offload_build_unsealed`
-//! instead, and seal them on the BlueField-3's AES-GCM engine (engine.c, DOCA): each thread
-//! has an engine context of its own, keeps up to `depth=N` seals in flight (at most 256) across its
-//! connections' copies, and header-protects each packet as its seal completes. It reports the
-//! Arm time per packet that takes, without the time spent polling an engine with nothing done,
-//! and each thread's time per copy. Only where DOCA's headers were at build time: on the card.
+//! instead, and seal them on the BlueField-3's AES-GCM engine, through DOCA (engine.c) or with
+//! `via=dpdk` DPDK's crypto interface (dpdk.c): each thread has an engine context of its own,
+//! posts its seals `group=N` at a time, keeps up to `depth=N` in flight (at most 256 with DOCA)
+//! across its connections' copies, and header-protects each packet as its seal completes. It
+//! reports the Arm time per packet that takes, without the time spent polling an engine with
+//! nothing done, and each thread's time per copy. Only where DOCA's headers were at build time:
+//! on the card. DPDK needs hugepages and the capabilities in ../gcm-sweep.sh.
+//!
+//! With `stack`, `arm` or `engine`, `warm=N` sends N objects before the three that are timed.
+//! A server updates its keys once within its first 1,000 packets, and giving an engine a new
+//! key takes tens of microseconds: warmed past that, the times hold no such update.
 //!
 //! With `far=IP:PORT` the subscribers are not all at one address: the copy for connection i,
 //! when i is odd, is to go to IP, port PORT + i, on another machine. Something there has to
@@ -56,7 +62,7 @@
 //! on (the Nth of the objects' datagrams over all of them); given here too, it says that one
 //! object of one connection is to lose a packet, and none otherwise.
 //!
-//! Usage: quic-open LOCAL_IP [conns=N] [drop=N] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | engine [threads=N] [depth=N] | SENDER [ARG...])
+//! Usage: quic-open LOCAL_IP [conns=N] [drop=N] [warm=N] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | engine [threads=N] [depth=N] [group=N] [via=dpdk] | SENDER [ARG...])
 //!        quic-open LOCAL_IP [conns=N] [drop=N] client SERVER_IP
 //! SENDER gets one more argument, the address the clients know their servers by, and then
 //! three per connection: header-protection key and connection ID in hex, and the address its
@@ -87,9 +93,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 
 const OBJECTS: usize = 3;
 const MOST: usize = 64; // packets in an object, at most. mmo_wire.h: DEPTH
-const FRAME_DATA: usize = 1200 - 8; // BENCH_PLAIN less the STREAM frame header
+const STREAM_HDR: usize = 17; // the sender's STREAM frame header: type, 8 B stream ID, 8 B offset
+const FRAME_DATA: usize = 1200 - STREAM_HDR; // BENCH_PLAIN less the STREAM frame header
 const CID_LEN: usize = 11; // with flags and a 4 B packet number: the sender's 16 B header
-const OVERHEAD: usize = 1 + CID_LEN + 4 + 8 + 16; // header, frame header and tag around the data
+const OVERHEAD: usize = 1 + CID_LEN + 4 + STREAM_HDR + 16; // header, frame header and tag around the data
 /// An object's length, bytes=N: 64 full frames unless said otherwise.
 static BYTES: AtomicUsize = AtomicUsize::new(MOST * FRAME_DATA);
 
@@ -244,16 +251,17 @@ fn expand<const N: usize>(secret: &[u8], label: &str) -> [u8; N] {
 }
 
 /// What the sender on the card builds for one packet (mmo_bench.c, mmo_dev.c), in software:
-/// short header, one STREAM frame, RFC 9001 packet and header protection.
-fn seal(key: &[u8; 16], iv: &[u8; 12], hp: &[u8; 16], cid: &[u8], stream: u8, packet: &server::OffloadedPacket) -> Vec<u8> {
+/// short header, one STREAM frame, RFC 9001 packet and header protection. As there, the header
+/// protection comes from the frame header alone, before any data.
+fn seal(key: &[u8; 16], iv: &[u8; 12], hp: &[u8; 16], cid: &[u8], stream: u64, packet: &server::OffloadedPacket) -> Vec<u8> {
     let mut d = vec![0x43 | (packet.key_phase as u8) << 2]; // short header, 4 B packet number
     d.extend_from_slice(cid);
     d.extend_from_slice(&(packet.number as u32).to_be_bytes());
     let header = d.len();
-    let len = (packet.offsets.end - packet.offsets.start) as u16;
-    d.extend_from_slice(&[0x0e | packet.fin as u8, stream]);
-    d.extend_from_slice(&(0x8000_0000 | packet.offsets.start as u32).to_be_bytes());
-    d.extend_from_slice(&(0x4000 | len).to_be_bytes());
+    d.push(0x0c | packet.fin as u8); // no length: the frame ends with the packet
+    d.extend_from_slice(&(3 << 62 | stream).to_be_bytes());
+    d.extend_from_slice(&(3 << 62 | packet.offsets.start).to_be_bytes());
+    let known: [u8; 16] = d[header..header + 16].try_into().unwrap();
     d.extend(packet.offsets.clone().map(|i| (i % 251) as u8));
 
     let mut nonce = *iv;
@@ -261,12 +269,16 @@ fn seal(key: &[u8; 16], iv: &[u8; 12], hp: &[u8; 16], cid: &[u8], stream: u8, pa
         *n ^= b;
     }
     let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_128_GCM, key).unwrap());
+    // GCM is a counter mode: the first 16 bytes of ciphertext, which are the sample, need only
+    // the first 16 of plaintext. This tag is dropped, and nothing sealed here is sent.
+    let mut sample = known;
+    let _ = key.seal_in_place_separate_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::empty(), &mut sample).unwrap();
+    let hp = aead::quic::HeaderProtectionKey::new(&aead::quic::AES_128, hp).unwrap();
+    let mask = hp.new_mask(&sample).unwrap();
     let (aad, payload) = d.split_at_mut(header);
     let nonce = aead::Nonce::assume_unique_for_key(nonce);
     let tag = key.seal_in_place_separate_tag(nonce, aead::Aad::from(&*aad), payload).unwrap();
     d.extend_from_slice(tag.as_ref());
-    let hp = aead::quic::HeaderProtectionKey::new(&aead::quic::AES_128, hp).unwrap();
-    let mask = hp.new_mask(&d[header..header + 16]).unwrap();
     d[0] ^= mask[0] & 0x1f;
     for i in 0..4 {
         d[header - 4 + i] ^= mask[1 + i];
@@ -696,32 +708,39 @@ fn read(client: &mut client::Side) -> Option<(String, Vec<u8>, bool)> {
 
 /// What a building thread did with its connections' copies of an object: time writing the
 /// streams, building the packets, posting their seals, collecting the seals and applying
-/// header protection, and polling an engine that had nothing done (the last three with
-/// `engine` only); its time in all; and the datagrams of each copy
+/// header protection, polling an engine that had nothing done, and giving it a connection's
+/// new key (the last four with `engine` only); its time in all; and the datagrams of each copy
 struct Work {
-    times: [Duration; 5],
+    times: [Duration; 6],
     wall: Duration,
     copies: Vec<Vec<Vec<u8>>>,
 }
 
+/// Bytes that hold a share's copies of an object: its packets carry at least 1,000 bytes each,
+/// in datagrams of at most 1,500
+fn room(share: usize) -> usize {
+    share * (bytes() / 1000 + 2) * 1500
+}
+
 /// arm: writes the object on each connection's stream and builds and seals its copy with
-/// offload_build
-fn build(conns: &mut [Conn], ids: &[server::StreamId], data: &[u8]) -> Work {
+/// offload_build, all of them in `buf`, as `engine` does in its own
+fn build(buf: &mut Vec<u8>, conns: &mut [Conn], ids: &[server::StreamId], data: &[u8]) -> Work {
     let begin = Instant::now();
-    let (mut times, mut copies, mut buf) = ([Duration::ZERO; 5], Vec::new(), Vec::with_capacity(1 << 17));
+    let (mut times, mut copies) = ([Duration::ZERO; 6], Vec::new());
+    buf.clear();
     for (c, &id) in conns.iter_mut().zip(ids) {
         let conn = c.server.conn();
         let start = Instant::now();
         assert_eq!(conn.send_stream(id).write(data).unwrap(), data.len());
         conn.send_stream(id).finish().unwrap();
         times[0] += start.elapsed();
-        buf.clear();
         let start = Instant::now();
-        let datagrams = conn.offload_build(start, id, &mut buf);
+        copies.push(conn.offload_build(start, id, buf));
         times[1] += start.elapsed();
-        copies.push(datagrams.into_iter().map(|d| buf[d].to_vec()).collect());
     }
-    Work { times, wall: begin.elapsed(), copies }
+    let wall = begin.elapsed();
+    let copies = copies.into_iter().map(|copy| copy.into_iter().map(|d| buf[d].to_vec()).collect()).collect();
+    Work { times, wall, copies }
 }
 
 #[cfg(quic_open_doca)]
@@ -733,7 +752,7 @@ mod engine {
 
     pub struct Engine;
 
-    pub fn start(_: &[Conn], _: usize, _: usize) -> Vec<Engine> {
+    pub fn start(_: &[Conn], _: usize, _: usize, _: usize, _: bool) -> Vec<Engine> {
         unreachable!()
     }
 
@@ -752,8 +771,9 @@ fn main() {
     let (n, drop) = (number(option("conns=")).unwrap_or(4), number(option("drop=")));
     let far: Option<SocketAddr> = option("far=").map(|text| text.parse().expect("far=IP:PORT"));
     let reorder = option("reorder").is_some();
-    let threads = number(option("threads="));
-    let depth = number(option("depth="));
+    let (threads, warm) = (number(option("threads=")), number(option("warm=")).unwrap_or(0));
+    let (depth, group) = (number(option("depth=")), number(option("group=")));
+    let via = option("via=");
     if let Some(bytes) = number(option("bytes=")) {
         assert!((1..=MOST * FRAME_DATA).contains(&bytes), "bytes= is 1 to {}", MOST * FRAME_DATA);
         BYTES.store(bytes, Ordering::Relaxed);
@@ -761,7 +781,7 @@ fn main() {
     let remote = args.get(1).is_some_and(|a| a == "remote") && (args.remove(1), true).1;
     if args.len() < 2 || n == 0 {
         eprintln!(
-            "usage: quic-open LOCAL_IP [conns=N] [drop=N] [bytes=N] [reorder] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | engine [threads=N] [depth=N] | SENDER [ARG...])\n\
+            "usage: quic-open LOCAL_IP [conns=N] [drop=N] [bytes=N] [warm=N] [reorder] [far=IP:PORT] [remote] (soft | stack | arm [threads=N] | engine [threads=N] [depth=N] [group=N] [via=dpdk] | SENDER [ARG...])\n\
              \x20      quic-open LOCAL_IP [conns=N] [drop=N] [bytes=N] client SERVER_IP"
         );
         exit(2);
@@ -776,9 +796,14 @@ fn main() {
     let arm = args[1] == "arm" || engine;
     let threads = threads.unwrap_or(1);
     assert!(threads >= 1 && (arm || threads == 1), "threads=N, 1 or more, goes with arm or engine");
-    let depth = depth.unwrap_or(64);
-    assert!((1..=256).contains(&depth) && (engine || depth == 64), "depth=N, 1 to 256 (see engine.c), goes with engine");
+    assert!(engine || (depth.is_none() && group.is_none() && via.is_none()), "depth=, group= and via= go with engine");
+    assert!(via.as_ref().map_or(true, |via| via == "doca" || via == "dpdk"), "via= is doca or dpdk");
+    let dpdk = via.is_some_and(|via| via == "dpdk");
+    let (depth, group) = (depth.unwrap_or(64), group.unwrap_or(1));
+    let most = if dpdk { 4096 } else { 256 }; // see engine.c
+    assert!((1..=most).contains(&depth) && (1..=depth).contains(&group), "depth=N is 1 to {most}, and group=N 1 to that");
     assert!(!engine || cfg!(quic_open_doca), "engine needs DOCA's headers where it was built: build it on the card");
+    assert!(warm == 0 || stack || arm, "warm=N goes with stack, arm or engine");
     let local = SocketAddr::new(local_ip, 4443);
     // What the clients know their servers by. In this process it only has to differ from
     // their own address, which is where the sender's frames arrive.
@@ -848,15 +873,22 @@ fn main() {
     // Arm time the servers' stacks take for the objects: writing, reserving (or with arm,
     // building and sealing), and from here on sending and receiving.
     let (mut writing, mut reserving) = (Duration::ZERO, Duration::ZERO);
-    // arm: packets built, and the time from the threads' start to the last one's end
+    // arm: packets built, and the slowest thread's time for each object, summed
     let (mut built, mut building) = (0, Duration::ZERO);
     // arm: what the threads spent, summed over them (see Work), and their time in all
-    let (mut spent, mut walls) = ([Duration::ZERO; 5], Duration::ZERO);
+    let (mut spent, mut walls) = ([Duration::ZERO; 6], Duration::ZERO);
     // engine: a context per thread, kept for the run, its keys made before the first object
     let share = n.div_ceil(threads);
-    let mut engines = if engine { engine::start(&conns, share, depth) } else { Vec::new() };
-    conns.iter_mut().for_each(|c| c.server.busy = Default::default());
-    for object in 0..OBJECTS {
+    let mut engines = if engine { engine::start(&conns, share, depth, group, dpdk) } else { Vec::new() };
+    // arm: a buffer per thread, its pages touched before the first object as an engine's are
+    let mut bufs = vec![vec![1; if engine { 0 } else { room(share) }]; if arm { threads } else { 0 }];
+    for object in 0..warm + OBJECTS {
+        if object == warm {
+            // Only what follows is reported
+            (writing, reserving, built, building) = (Duration::ZERO, Duration::ZERO, 0, Duration::ZERO);
+            (spent, walls) = Default::default();
+            conns.iter_mut().for_each(|c| c.server.busy = Default::default());
+        }
         if let (1, Some(client)) = (object, &mut conns[n - 1].client) {
             client.conn().force_key_update(); // the server follows when it hears of it
         }
@@ -873,7 +905,7 @@ fn main() {
                 c.server.conn().send_stream(stream).finish().unwrap();
             }
             writing += start.elapsed();
-            let id = server::VarInt::from(stream).into_inner() as u8;
+            let id = server::VarInt::from(stream).into_inner();
             let before = c.server.conn().stats();
             if stack || arm {
                 streams.push((stream, id, before, String::new()));
@@ -916,24 +948,24 @@ fn main() {
         let mut want = vec![packets(); n];
         if arm {
             let ids: Vec<_> = streams.iter().map(|s| s.0).collect();
-            let start = Instant::now();
             let data = &data;
             let works: Vec<Work> = thread::scope(|scope| {
-                let mut engines = engines.iter_mut();
+                let (mut engines, mut bufs) = (engines.iter_mut(), bufs.iter_mut());
                 let workers: Vec<_> = conns
                     .chunks_mut(share)
                     .zip(ids.chunks(share))
                     .map(|(conns, ids)| {
-                        let engine = engines.next();
+                        let (engine, buf) = (engines.next(), bufs.next().expect("a buffer per thread"));
                         scope.spawn(move || match engine {
                             Some(engine) => engine::work(engine, conns, ids, data),
-                            None => build(conns, ids, data),
+                            None => build(buf, conns, ids, data),
                         })
                     })
                     .collect();
                 workers.into_iter().map(|w| w.join().expect("a building thread")).collect()
             });
-            building += start.elapsed();
+            // The slowest thread's: after it a thread copies the datagrams out for the clients
+            building += works.iter().map(|w| w.wall).max().unwrap();
             for (i, copy) in works.iter().flat_map(|w| &w.copies).enumerate() {
                 want[i] = copy.len();
                 streams[i].3 = format!(", {} packets built", copy.len());
@@ -951,7 +983,7 @@ fn main() {
             "object {object}: each of {n} servers {}",
             match (stack, arm) {
                 (true, _) => "is to send it itself".into(),
-                (_, true) if engine => format!("built it itself and sealed it on the engine, on {threads} threads, {depth} seals in flight on each"),
+                (_, true) if engine => format!("built it itself and sealed it on the engine, on {threads} threads, {depth} seals in flight on each, {group} posted at a time through {}", if dpdk { "DPDK" } else { "DOCA" }),
                 (_, true) => format!("built and sealed it itself, on {threads} threads"),
                 _ => format!("recorded {} packets as sent without building them", packets()),
             }
@@ -1137,6 +1169,15 @@ fn main() {
         all / copies,
         all / copies / per_copy as u32,
     );
+    if arm {
+        // Everything a thread did but writing the streams, polling an idle engine, and giving
+        // it new keys: every connection here updates its keys once, early on
+        println!(
+            "a building thread was busy {:.0} ns a packet, stream writes aside; new keys took {:.1?} in all",
+            (walls - spent[0] - spent[4] - spent[5]).as_nanos() as f64 / built as f64,
+            spent[5],
+        );
+    }
     if arm && !engine {
         println!(
             "offload_build on {threads} threads: {:.2?} a packet on a thread; writing and building, {:.0} packets/s from all of them together; {:.1?} a copy on a thread",
@@ -1148,9 +1189,10 @@ fn main() {
     if engine {
         let packets = built as u32;
         println!(
-            "engine on {threads} threads, {depth} seals in flight on each: Arm time {:.2?} a packet (building {:.2?}, posting the seal {:.2?}, \
+            "engine through {} on {threads} threads, {depth} seals in flight on each, posted in groups of {group}: Arm time {:.2?} a packet (building {:.2?}, posting the seal {:.2?}, \
              collecting it and header protection {:.2?}), and {:.2?} a packet polling while nothing was done; {:.1?} a copy on a thread; \
              writing, building and sealing, {:.0} packets/s from all of them together",
+            if dpdk { "DPDK" } else { "DOCA" },
             (spent[1] + spent[2] + spent[3]) / packets,
             spent[1] / packets,
             spent[2] / packets,
