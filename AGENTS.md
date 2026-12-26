@@ -36,6 +36,24 @@ Relay profiles contain launch settings only. Workload settings are shared across
 all relays in a bench. Keep relay-specific behavior in profile data rather than
 branches on relay names in the runner or analysis.
 
+## Ideas and experiments
+
+Each idea has one short name and one row in the ledger in `docs/README.md`.
+
+- Use the name for its `experiments/<idea>/` folder, its branch in the workspace
+  and in every fork it touches, and its `artifacts/<idea>/<date>-<run>/` runs.
+  Older ideas keep the branch and run names the ledger lists.
+- Add the row before the first experiment. Keep one plan in
+  `docs/proposals/<date>-<idea>.md`, with its status and verdict at the top.
+- Commit scripts, probe patches, and small results to `experiments/<idea>/<run>/`.
+  `artifacts/` is not in git. This repository is public, so replace login names and
+  leave out host files and secrets.
+- With each run, save the workspace and fork commits, any uncommitted diff, and the
+  settings. Do not delete a run that a document cites.
+- An idea ends with a verdict in its row, also when it is dropped. Merge adopted
+  code, behind a setting if it is optional; tag and drop the other branches.
+- Work on one idea per worktree, not in a checkout that another session is using.
+
 ## Checks
 
 Run commands through `nix develop --command just RECIPE`. `fix-tools` formats the

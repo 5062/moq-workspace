@@ -13,8 +13,8 @@ experiments run on.
 | `moq-bench/` | The implementation-independent reference peers; see `moq-bench/README.md` |
 | `profiles/` | One `just bench` launch profile per relay |
 | `moq-trace.toml` | The bench suite: the profiles, the peers, and the protocol every relay negotiates |
-| `experiments/` | Host configurations for distributed runs |
-| [`docs/`](docs/README.md) | Relay measurement references, proposals, and design history |
+| `experiments/` | Scripts, probe patches, and small results per idea, and host configurations for distributed runs |
+| [`docs/`](docs/README.md) | Relay measurement references, the ledger of ideas, and design history |
 | `draft/` | Notes outside the toolkit's scope |
 
 The submodules:
@@ -22,12 +22,12 @@ The submodules:
 | Path | Repository | Branch |
 |---|---|---|
 | `moq-trace/` | [5062/moq-trace](https://github.com/5062/moq-trace) | `main` |
-| `relays/moq-dev-moq/` | [5062/moq](https://github.com/5062/moq) | `moq-trace` |
+| `relays/moq-dev-moq/` | [5062/moq](https://github.com/5062/moq) | `arm-fast-path` |
 | `relays/cloudflare-moq-rs/` | [5062/moq-rs](https://github.com/5062/moq-rs) | `moq-trace` |
 | `relays/google-quiche/` | [5062/quiche](https://github.com/5062/quiche) | `moq-trace` |
 | `relays/facebook-moxygen/` | [5062/moxygen](https://github.com/5062/moxygen) | `moq-trace` |
-| `deps/quinn/` | [5062/quinn](https://github.com/5062/quinn) | `moq-trace/quinn-0.11` |
-| `deps/web-transport/` | [5062/web-transport](https://github.com/5062/web-transport) | `moq-trace/web-transport-quinn-0.12` |
+| `deps/quinn/` | [5062/quinn](https://github.com/5062/quinn) | `dpdk-engine-seal` |
+| `deps/web-transport/` | [5062/web-transport](https://github.com/5062/web-transport) | `moq-trace/arm-fast-path` |
 | `deps/mvfst/` | [5062/mvfst](https://github.com/5062/mvfst) | `moq-trace` |
 
 ## Setup
@@ -125,7 +125,7 @@ affected relay/transport forks:
 1. Update the reader and validation in `python/` together with the providers
    and facades in `moq-trace/`. Commit the toolkit and each affected fork on the
    branch listed above. Submodules check out a detached commit, so switch to the branch
-   first, for example `git -C relays/moq-dev-moq switch moq-trace`.
+   first, for example `git -C relays/moq-dev-moq switch arm-fast-path`.
 2. Run `nix develop --command just check-all`, which checks the Rust/C++
    instrumentation, Python tooling, native decoder, and captured event contract.
    It also checks fork pins and the bench suite, tests the peers and traced

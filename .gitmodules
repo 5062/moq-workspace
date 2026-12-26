@@ -9,7 +9,7 @@
 [submodule "deps/quinn"]
 	path = deps/quinn
 	url = https://github.com/5062/quinn.git
-	branch = dpa-first-transmission
+	branch = dpdk-engine-seal
 [submodule "deps/web-transport"]
 	path = deps/web-transport
 	url = https://github.com/5062/web-transport.git
